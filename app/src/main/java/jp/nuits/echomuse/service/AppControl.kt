@@ -18,6 +18,8 @@ import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import android.widget.TextView
 import jp.nuits.muse.protocol.CommandFailure
+import jp.nuits.muse.protocol.JsonType
+import jp.nuits.muse.protocol.Parameter
 import org.json.JSONArray
 import org.json.JSONObject
 import java.text.Normalizer
@@ -381,6 +383,71 @@ internal object AppControlCommands {
         "ui.log" to "Recent on-device app-control log entries (time, command, target app).",
     )
 
+    /**
+     * Param schema per command. The SDK only forwards declared params, so
+     * every key the implementation reads must appear here
+     * (CommandSchemaTest checks). Action-selecting params are required:
+     * a missing action/direction must error, never fall back to a default
+     * gesture such as "back" or swipe up.
+     */
+    val parameters: Map<String, CommandParams> = linkedMapOf(
+        "ui.elements" to CommandParams(),
+        "ui.tap" to CommandParams(
+            optional = mapOf(
+                "text" to Parameter(
+                    JsonType.STRING,
+                    "Tap the element whose text/description contains this. Give text, or x and y.",
+                ),
+                "x" to Parameter(JsonType.NUMBER, "Tap x coordinate in pixels. Needs y too."),
+                "y" to Parameter(JsonType.NUMBER, "Tap y coordinate in pixels. Needs x too."),
+                "confirm" to Parameter(
+                    JsonType.BOOLEAN,
+                    "True only after the user confirmed an irreversible-looking tap (send/buy/delete/...).",
+                ),
+            ),
+        ),
+        "ui.swipe" to CommandParams(
+            required = mapOf(
+                "direction" to Parameter(JsonType.STRING, "\"up\", \"down\", \"left\" or \"right\"."),
+            ),
+            optional = mapOf(
+                "distance" to Parameter(
+                    JsonType.INTEGER,
+                    "Swipe distance as percent of screen, 10-90. Default 50.",
+                ),
+            ),
+        ),
+        "ui.scroll" to CommandParams(
+            required = mapOf(
+                "direction" to Parameter(JsonType.STRING, "\"forward\" or \"backward\"."),
+            ),
+        ),
+        "ui.input" to CommandParams(
+            required = mapOf(
+                "text" to Parameter(JsonType.STRING, "Text to type into the field. Never sends."),
+            ),
+            optional = mapOf(
+                "target" to Parameter(
+                    JsonType.STRING,
+                    "Label/hint of the editable field to type into. Omit for the focused field.",
+                ),
+                "confirm" to Parameter(
+                    JsonType.BOOLEAN,
+                    "True only after user confirmation if focusing the field needs a risky click.",
+                ),
+            ),
+        ),
+        "ui.global" to CommandParams(
+            required = mapOf(
+                "action" to Parameter(
+                    JsonType.STRING,
+                    "\"back\", \"home\", \"recents\", \"notifications\", \"quick_settings\" or \"lock\".",
+                ),
+            ),
+        ),
+        "ui.log" to CommandParams(),
+    )
+
     private val mainHandler = Handler(Looper.getMainLooper())
 
     /** ui.* commands run one at a time; overlapping taps cannot race guards. */
@@ -669,7 +736,7 @@ internal object AppControlCommands {
         pkg: String,
         params: JSONObject,
     ): JSONObject {
-        val direction = params.optString("direction", "up").lowercase()
+        val direction = parseSwipeDirection(params)
         val distance = params.optInt("distance", 50).coerceIn(10, 90) / 100f
         val metrics = context.resources.displayMetrics
         val w = metrics.widthPixels.toFloat()
@@ -693,7 +760,7 @@ internal object AppControlCommands {
         pkg: String,
         params: JSONObject,
     ): JSONObject {
-        val forward = params.optString("direction", "forward").lowercase() != "backward"
+        val forward = parseScrollForward(params)
         val scrollable = collect(root).nodes.firstOrNull { it.isScrollable }
         val ok = if (scrollable != null) {
             scrollable.performAction(
@@ -809,7 +876,7 @@ internal object AppControlCommands {
         pkg: String,
         params: JSONObject,
     ): JSONObject {
-        val action = params.optString("action", "back").lowercase()
+        val action = parseGlobalAction(params)
         val code = when (action) {
             "back" -> AccessibilityService.GLOBAL_ACTION_BACK
             "home" -> AccessibilityService.GLOBAL_ACTION_HOME
@@ -831,6 +898,39 @@ internal object AppControlCommands {
         AppControlLog.append(context, "ui.global", pkg, action)
         return JSONObject().put("done", ok).put("action", action)
     }
+
+    // -- param parsing (fail closed: no default gesture when the caller
+    //    forgot the action/direction; that once turned ui.global home
+    //    into an unintended "back")
+
+    internal fun parseGlobalAction(params: JSONObject): String {
+        val action = params.optString("action").trim().lowercase()
+        if (action !in setOf("back", "home", "recents", "notifications", "quick_settings", "lock")) {
+            throw CommandFailure(
+                "invalid_params",
+                "action is required: back/home/recents/notifications/quick_settings/lock",
+            )
+        }
+        return action
+    }
+
+    internal fun parseSwipeDirection(params: JSONObject): String {
+        val direction = params.optString("direction").trim().lowercase()
+        if (direction !in setOf("up", "down", "left", "right")) {
+            throw CommandFailure("invalid_params", "direction is required: up/down/left/right")
+        }
+        return direction
+    }
+
+    internal fun parseScrollForward(params: JSONObject): Boolean =
+        when (params.optString("direction").trim().lowercase()) {
+            "forward" -> true
+            "backward" -> false
+            else -> throw CommandFailure(
+                "invalid_params",
+                "direction is required: forward/backward",
+            )
+        }
 
     // -- gestures -----------------------------------------------------------
 

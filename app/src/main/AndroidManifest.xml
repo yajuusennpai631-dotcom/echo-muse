@@ -40,6 +40,18 @@
             <action android:name="android.intent.action.MAIN" />
             <category android:name="android.intent.category.LAUNCHER" />
         </intent>
+        <!-- Known apps for app.launch: explicit package visibility so
+             getLaunchIntentForPackage does not return null for installed
+             apps on Android 11+. Keep in sync with ExtraCommands.knownApps. -->
+        <package android:name="com.google.android.youtube" />
+        <package android:name="com.android.chrome" />
+        <package android:name="jp.naver.line.android" />
+        <package android:name="com.discord" />
+        <package android:name="com.android.settings" />
+        <package android:name="com.android.camera2" />
+        <package android:name="com.google.android.gm" />
+        <package android:name="com.twitter.android" />
+        <package android:name="com.google.android.calendar" />
     </queries>
 
     <application

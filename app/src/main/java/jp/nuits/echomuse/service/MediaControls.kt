@@ -78,6 +78,11 @@ internal object MediaControls {
         "media.now_playing" to "Get playback state, track title and artist from the active player when available.",
     )
 
+    /** No media command takes params; declared explicitly so registration
+     *  never silently drops a param a future implementation starts reading. */
+    val parameters: Map<String, CommandParams> =
+        descriptions.keys.associateWith { CommandParams() }
+
     fun hasAccess(context: Context): Boolean =
         context.getSystemService(NotificationManager::class.java)
             ?.isNotificationListenerAccessGranted(ComponentName(context, MediaAccessService::class.java)) == true

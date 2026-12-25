@@ -25,6 +25,8 @@ import com.google.zxing.MultiFormatReader
 import com.google.zxing.RGBLuminanceSource
 import com.google.zxing.common.HybridBinarizer
 import jp.nuits.muse.protocol.CommandFailure
+import jp.nuits.muse.protocol.JsonType
+import jp.nuits.muse.protocol.Parameter
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.Locale
@@ -490,10 +492,71 @@ internal object ExtraCommands {
         "speech.status" to "Report whether on-device speech recognition is available for short commands.",
     )
 
+    /**
+     * Param schema per command. The SDK only forwards declared params, so
+     * every key execute() reads must appear here (CommandSchemaTest checks).
+     * Params whose absence would cause an unintended action (torch on,
+     * DND off, clipboard wipe) are required, never defaulted.
+     */
+    val parameters: Map<String, CommandParams> = linkedMapOf(
+        "notifications.list" to CommandParams(
+            optional = mapOf(
+                "limit" to Parameter(JsonType.INTEGER, "Maximum notifications to return. Default 10."),
+            ),
+        ),
+        "torch.set" to CommandParams(
+            required = mapOf(
+                "on" to Parameter(JsonType.BOOLEAN, "True turns the flashlight on, false turns it off."),
+            ),
+        ),
+        "gadget.vibrate" to CommandParams(
+            optional = mapOf(
+                "pattern" to Parameter(JsonType.STRING, "\"short\" (default), \"long\" or \"double\"."),
+            ),
+        ),
+        "gadget.find" to CommandParams(),
+        "app.launch" to CommandParams(
+            optional = mapOf(
+                "app" to Parameter(
+                    JsonType.STRING,
+                    "Known app name: youtube, chrome, line, discord, settings, camera, gmail, x, calendar.",
+                ),
+                "package" to Parameter(
+                    JsonType.STRING,
+                    "Android package name, e.g. com.discord. Give app or package.",
+                ),
+            ),
+        ),
+        "browser.open" to CommandParams(
+            required = mapOf(
+                "url" to Parameter(JsonType.STRING, "http/https URL to open."),
+            ),
+        ),
+        "dnd.set" to CommandParams(
+            required = mapOf(
+                "mode" to Parameter(JsonType.STRING, "\"off\", \"priority\" or \"all\"."),
+            ),
+        ),
+        "tts.speak" to CommandParams(
+            required = mapOf(
+                "text" to Parameter(JsonType.STRING, "Text to speak aloud."),
+            ),
+        ),
+        "clipboard.set" to CommandParams(
+            required = mapOf(
+                "text" to Parameter(JsonType.STRING, "Text to write to the clipboard."),
+            ),
+        ),
+        "clipboard.get" to CommandParams(),
+        "usb.list" to CommandParams(),
+        "nfc.status" to CommandParams(),
+        "speech.status" to CommandParams(),
+    )
+
     private const val MAX_CLIPBOARD_CHARS = 4_000
     private const val MAX_URL_CHARS = 2_048
 
-    private val knownApps = mapOf(
+    internal val knownApps = mapOf(
         "youtube" to "com.google.android.youtube",
         "chrome" to "com.android.chrome",
         "line" to "jp.naver.line.android",
@@ -516,7 +579,7 @@ internal object ExtraCommands {
     ): JSONObject = when (name) {
         "notifications.list" -> JSONObject()
             .put("notifications", JSONArray(NotificationInbox.list(params.optInt("limit", 10)).map { it.toJson() }))
-        "torch.set" -> setTorch(context, params.optBoolean("on", true))
+        "torch.set" -> setTorch(context, parseTorchOn(params))
         "gadget.vibrate" -> vibrate(context, params.optString("pattern", "short"))
         "gadget.find" -> {
             onFindDevice()
@@ -526,7 +589,7 @@ internal object ExtraCommands {
         }
         "app.launch" -> launchApp(context, params.optString("app").ifEmpty { params.optString("package") })
         "browser.open" -> openBrowser(context, params.optString("url"))
-        "dnd.set" -> setDnd(context, params.optString("mode", "off"))
+        "dnd.set" -> setDnd(context, parseDndMode(params))
         "tts.speak" -> {
             val text = params.optString("text").trim()
             if (text.isEmpty()) throw CommandFailure("invalid_params", "text is required")
@@ -535,7 +598,7 @@ internal object ExtraCommands {
                 .put("japanese_voice_available", tts.japaneseAvailable)
         }
         "clipboard.set" -> {
-            val text = params.optString("text")
+            val text = parseClipboardText(params)
             if (text.length > MAX_CLIPBOARD_CHARS) {
                 throw CommandFailure(
                     "invalid_params",
@@ -593,6 +656,31 @@ internal object ExtraCommands {
                     android.speech.SpeechRecognizer.isOnDeviceRecognitionAvailable(context),
             )
         else -> throw CommandFailure("unsupported", "unknown command: $name")
+    }
+
+    // -- param parsing (fail closed: a missing param must never turn into
+    //    an unintended action such as torch on, DND off or clipboard wipe)
+
+    internal fun parseTorchOn(params: JSONObject): Boolean {
+        if (!params.has("on")) {
+            throw CommandFailure("invalid_params", "on (boolean) is required")
+        }
+        return params.optBoolean("on")
+    }
+
+    internal fun parseDndMode(params: JSONObject): String {
+        val mode = params.optString("mode").trim().lowercase()
+        if (mode !in setOf("off", "priority", "all")) {
+            throw CommandFailure("invalid_params", "mode must be off, priority or all")
+        }
+        return mode
+    }
+
+    internal fun parseClipboardText(params: JSONObject): String {
+        if (!params.has("text")) {
+            throw CommandFailure("invalid_params", "text is required")
+        }
+        return params.optString("text")
     }
 
     private fun setTorch(context: Context, on: Boolean): JSONObject {
@@ -667,7 +755,7 @@ internal object ExtraCommands {
         val key = app.trim().lowercase()
         if (key.isEmpty()) throw CommandFailure("invalid_params", "app or package is required")
         val packageName = knownApps[key] ?: app.trim()
-        val intent = context.packageManager.getLaunchIntentForPackage(packageName)
+        val intent = resolveLaunchIntent(context, packageName)
             ?: throw CommandFailure("not_found", "app not installed or not launchable: $packageName")
         intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         try {
@@ -676,6 +764,30 @@ internal object ExtraCommands {
             throw CommandFailure("failed", "could not launch $packageName: ${e.message}")
         }
         return JSONObject().put("launched", packageName)
+    }
+
+    /**
+     * getLaunchIntentForPackage returns null when the package is not
+     * visible to us (Android 11+ package visibility) even if installed.
+     * The manifest declares the known apps in <queries><package>, and as a
+     * fallback we resolve the launcher activity explicitly by component.
+     */
+    private fun resolveLaunchIntent(context: Context, packageName: String): Intent? {
+        val pm = context.packageManager
+        pm.getLaunchIntentForPackage(packageName)?.let { return it }
+        val probe = Intent(Intent.ACTION_MAIN)
+            .addCategory(Intent.CATEGORY_LAUNCHER)
+            .setPackage(packageName)
+        val resolved = try {
+            @Suppress("DEPRECATION")
+            pm.queryIntentActivities(probe, 0)
+        } catch (_: Exception) {
+            emptyList()
+        }
+        val activity = resolved.firstOrNull()?.activityInfo ?: return null
+        return Intent(Intent.ACTION_MAIN)
+            .addCategory(Intent.CATEGORY_LAUNCHER)
+            .setClassName(activity.packageName, activity.name)
     }
 
     private fun openBrowser(context: Context, url: String): JSONObject {

@@ -3638,11 +3638,31 @@ A smart display / spare phone running Echo Muse with local Hey Muse wake-word de
                 }
             },
         ) + chatCommands(session, ownerKey) + MediaControls.descriptions.map { (name, description) ->
-            Command(name = name, description = description) { params -> invokeGuarded(name, params) }
+            // Declare the param schema: the SDK only forwards declared
+            // params, so description-only registration delivered {}.
+            val schema = MediaControls.parameters[name] ?: CommandParams()
+            Command(
+                name = name,
+                description = description,
+                required = schema.required,
+                optional = schema.optional,
+            ) { params -> invokeGuarded(name, params) }
         } + ExtraCommands.descriptions.map { (name, description) ->
-            Command(name = name, description = description) { params -> invokeGuarded(name, params) }
+            val schema = ExtraCommands.parameters[name] ?: CommandParams()
+            Command(
+                name = name,
+                description = description,
+                required = schema.required,
+                optional = schema.optional,
+            ) { params -> invokeGuarded(name, params) }
         } + AppControlCommands.descriptions.map { (name, description) ->
-            Command(name = name, description = description) { params -> invokeGuarded(name, params) }
+            val schema = AppControlCommands.parameters[name] ?: CommandParams()
+            Command(
+                name = name,
+                description = description,
+                required = schema.required,
+                optional = schema.optional,
+            ) { params -> invokeGuarded(name, params) }
         }
     }
 
