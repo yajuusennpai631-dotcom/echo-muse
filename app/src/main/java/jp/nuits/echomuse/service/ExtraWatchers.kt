@@ -46,8 +46,16 @@ internal class MotionWatcher(
     var watching: Boolean = false
         private set
 
+    private val lock = Any()
+    @Volatile private var failureCooldownUntilMs = 0L
+
     fun start() {
+        synchronized(lock) { startLocked() }
+    }
+
+    private fun startLocked() {
         if (watching) return
+        if (System.currentTimeMillis() < failureCooldownUntilMs) return
         if (context.checkSelfPermission(Manifest.permission.CAMERA) !=
             PackageManager.PERMISSION_GRANTED
         ) {
@@ -126,7 +134,7 @@ internal class MotionWatcher(
 
                             override fun onConfigureFailed(s: CameraCaptureSession) {
                                 s.close()
-                                stop()
+                                failAndStop()
                             }
                         },
                         handler,
@@ -135,18 +143,23 @@ internal class MotionWatcher(
 
                 override fun onDisconnected(camera: CameraDevice) {
                     camera.close()
-                    stop()
+                    failAndStop()
                 }
 
                 override fun onError(camera: CameraDevice, error: Int) {
                     camera.close()
-                    stop()
+                    failAndStop()
                 }
             }, handler)
         } catch (e: Exception) {
             Log.w(TAG, "motion watch camera unavailable", e)
-            stop()
+            failAndStop()
         }
+    }
+
+    private fun failAndStop() {
+        failureCooldownUntilMs = System.currentTimeMillis() + FAILURE_COOLDOWN_MS
+        stop()
     }
 
     /** Y plane sampled to a 32x24 grid of luma values. */
@@ -169,6 +182,10 @@ internal class MotionWatcher(
     }
 
     fun stop() {
+        synchronized(lock) { stopLocked() }
+    }
+
+    private fun stopLocked() {
         val wasWatching = watching
         watching = false
         prevFrame = null
@@ -198,6 +215,7 @@ internal class MotionWatcher(
         const val HEIGHT = 240
         const val GRID_W = 32
         const val GRID_H = 24
+        const val FAILURE_COOLDOWN_MS = 30_000L
         const val CHECK_INTERVAL_MS = 700L
     }
 }
@@ -231,23 +249,38 @@ internal class SensorReactions(
     fun start() {
         if (registered) return
         val sm = sensorManager() ?: return
-        listOf(
-            Sensor.TYPE_PROXIMITY to SensorManager.SENSOR_DELAY_NORMAL,
-            Sensor.TYPE_ACCELEROMETER to SensorManager.SENSOR_DELAY_UI,
-            Sensor.TYPE_PRESSURE to SensorManager.SENSOR_DELAY_NORMAL,
-        ).forEach { (type, delay) ->
-            sm.getDefaultSensor(type)?.let { sm.registerListener(this, it, delay) }
+        try {
+            listOf(
+                Sensor.TYPE_PROXIMITY to SensorManager.SENSOR_DELAY_NORMAL,
+                Sensor.TYPE_ACCELEROMETER to SensorManager.SENSOR_DELAY_UI,
+                Sensor.TYPE_PRESSURE to SensorManager.SENSOR_DELAY_NORMAL,
+            ).forEach { (type, delay) ->
+                sm.getDefaultSensor(type)?.let { sm.registerListener(this, it, delay) }
+            }
+            registered = true
+        } catch (e: Exception) {
+            Log.w("EchoMuse", "sensor register failed", e)
+            registered = false
         }
-        registered = true
     }
 
     fun stop() {
         if (!registered) return
-        manager?.unregisterListener(this)
+        try {
+            manager?.unregisterListener(this)
+        } catch (_: Exception) {
+        }
         registered = false
     }
 
     override fun onSensorChanged(event: SensorEvent) {
+        try {
+            onSensorChangedGuarded(event)
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun onSensorChangedGuarded(event: SensorEvent) {
         val now = System.currentTimeMillis()
         when (event.sensor.type) {
             Sensor.TYPE_PROXIMITY -> {
@@ -320,7 +353,10 @@ internal class BlePresence(
                 seenInWindow = true
                 if (!present) {
                     present = true
-                    onPresenceChanged(true)
+                    try {
+                        onPresenceChanged(true)
+                    } catch (_: Exception) {
+                    }
                 }
             }
         }
@@ -345,8 +381,17 @@ internal class BlePresence(
         ) {
             return
         }
-        val adapter = context.getSystemService(BluetoothManager::class.java)?.adapter ?: return
-        if (!adapter.isEnabled) return
+        val adapter = try {
+            context.getSystemService(BluetoothManager::class.java)?.adapter
+        } catch (_: Exception) {
+            null
+        } ?: return
+        val enabled = try {
+            adapter.isEnabled
+        } catch (_: Exception) {
+            false
+        }
+        if (!enabled) return
         val scanner = adapter.bluetoothLeScanner ?: return
         lastScanStartMs = now
         seenInWindow = false
@@ -372,7 +417,10 @@ internal class BlePresence(
             scanning = false
             if (!seenInWindow && present) {
                 present = false
-                onPresenceChanged(false)
+                try {
+                    onPresenceChanged(false)
+                } catch (_: Exception) {
+                }
             }
         }, SCAN_WINDOW_MS)
     }

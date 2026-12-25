@@ -193,7 +193,8 @@ internal class TtsSpeaker(private val context: Context) {
 
     fun ensureInit() {
         if (tts != null) return
-        tts = TextToSpeech(context.applicationContext) { status ->
+        try {
+            tts = TextToSpeech(context.applicationContext) { status ->
             if (status == TextToSpeech.SUCCESS) {
                 val result = tts?.setLanguage(Locale.JAPANESE)
                 japaneseAvailable = result != TextToSpeech.LANG_MISSING_DATA &&
@@ -201,6 +202,10 @@ internal class TtsSpeaker(private val context: Context) {
                 if (!japaneseAvailable) tts?.language = Locale.getDefault()
                 ready = true
             }
+            }
+        } catch (_: Exception) {
+            tts = null
+            ready = false
         }
     }
 
@@ -209,7 +214,11 @@ internal class TtsSpeaker(private val context: Context) {
         ensureInit()
         val engine = tts ?: return "unavailable"
         if (!ready) return "initializing"
-        val result = engine.speak(text.take(300), TextToSpeech.QUEUE_ADD, null, "echomuse-tts")
+        val result = try {
+            engine.speak(text.take(300), TextToSpeech.QUEUE_ADD, null, "echomuse-tts")
+        } catch (_: Exception) {
+            TextToSpeech.ERROR
+        }
         return when {
             result != TextToSpeech.SUCCESS -> "failed"
             !japaneseAvailable -> "spoken_without_japanese_voice"

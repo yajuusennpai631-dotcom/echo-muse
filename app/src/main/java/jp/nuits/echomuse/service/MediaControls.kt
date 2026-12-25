@@ -17,6 +17,14 @@ import org.json.JSONObject
  */
 class MediaAccessService : NotificationListenerService() {
     override fun onNotificationPosted(sbn: android.service.notification.StatusBarNotification?) {
+        try {
+            onNotificationPostedGuarded(sbn)
+        } catch (_: Exception) {
+            // A malformed notification must never kill the listener.
+        }
+    }
+
+    private fun onNotificationPostedGuarded(sbn: android.service.notification.StatusBarNotification?) {
         val notification = sbn?.notification ?: return
         val packageName = sbn.packageName ?: return
         if (packageName == this.packageName) return

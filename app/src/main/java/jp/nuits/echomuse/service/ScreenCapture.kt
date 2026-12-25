@@ -16,6 +16,7 @@ import android.util.DisplayMetrics
 import android.view.WindowManager
 import jp.nuits.muse.protocol.CommandFailure
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.ByteArrayOutputStream
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
@@ -82,7 +83,10 @@ internal object ScreenCapture {
         val reader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 2)
         var display: VirtualDisplay? = null
         try {
-            return suspendCancellableCoroutine { continuation ->
+            // Never hang forever waiting for a frame: the caller holds the
+            // mediaProjection foreground type until this returns.
+            return withTimeoutOrNull(10_000L) {
+                suspendCancellableCoroutine { continuation ->
                 var delivered = false
                 projection.registerCallback(object : MediaProjection.Callback() {
                     override fun onStop() {
@@ -151,7 +155,8 @@ internal object ScreenCapture {
                     }
                     null
                 }
-            }
+                }
+            } ?: throw CommandFailure("failed", "screen capture timed out")
         } finally {
             try {
                 display?.release()

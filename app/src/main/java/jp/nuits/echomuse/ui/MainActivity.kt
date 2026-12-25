@@ -361,6 +361,8 @@ class MainActivity : Activity() {
     private lateinit var dndStatus: TextView
     private lateinit var dndButton: TextView
     private lateinit var speechStatus: TextView
+    private lateinit var featureStatus: TextView
+    private var speechRecognizer: android.speech.SpeechRecognizer? = null
     private lateinit var chatButton: TextView
     private lateinit var chatLabel: TextView
     private var chatDialog: AlertDialog? = null
@@ -465,6 +467,7 @@ class MainActivity : Activity() {
 
     /** Short on-device speech command; the result goes to the selected chat. */
     private fun startLocalSpeechRecognition() {
+        if (speechRecognizer != null) return
         if (!android.speech.SpeechRecognizer.isRecognitionAvailable(this)) {
             EchoMuseRuntime.showNoticeCard(
                 "speech", getString(R.string.settings_row_speech),
@@ -473,6 +476,7 @@ class MainActivity : Activity() {
             return
         }
         val recognizer = android.speech.SpeechRecognizer.createSpeechRecognizer(this)
+        speechRecognizer = recognizer
         recognizer.setRecognitionListener(object : android.speech.RecognitionListener {
             override fun onResults(results: Bundle?) {
                 val text = results
@@ -483,6 +487,7 @@ class MainActivity : Activity() {
                     EchoMuseRuntime.sendChatToSelected("端末で聞き取ったよ: $text")
                 }
                 recognizer.destroy()
+                if (speechRecognizer === recognizer) speechRecognizer = null
             }
             override fun onError(error: Int) {
                 EchoMuseRuntime.showNoticeCard(
@@ -490,6 +495,7 @@ class MainActivity : Activity() {
                     "聞き取れなかったよ (error $error)",
                 )
                 recognizer.destroy()
+                if (speechRecognizer === recognizer) speechRecognizer = null
             }
             override fun onReadyForSpeech(params: Bundle?) = Unit
             override fun onBeginningOfSpeech() = Unit
@@ -511,6 +517,7 @@ class MainActivity : Activity() {
             recognizer.startListening(intent)
         } catch (_: Exception) {
             recognizer.destroy()
+            if (speechRecognizer === recognizer) speechRecognizer = null
         }
     }
 
@@ -1564,6 +1571,15 @@ class MainActivity : Activity() {
             startLocalSpeechRecognition()
         }
         speechStatus = speechBlock.first
+        val featureRow = row("機能の状態")
+        featureRow.orientation = LinearLayout.VERTICAL
+        featureRow.gravity = Gravity.START
+        featureStatus = label("", 14).apply {
+            setTextColor(0xFFFFC9A3.toInt())
+            gravity = Gravity.START or Gravity.CENTER_VERTICAL
+            maxLines = 4
+        }
+        featureRow.addView(featureStatus, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
         val pairing = row(getString(R.string.settings_row_pairing))
         pairStatus = label("", 15).apply {
             setTextColor(0xFFB4C1DF.toInt())
@@ -2304,6 +2320,13 @@ class MainActivity : Activity() {
                     R.string.settings_speech_ng
                 }
             )
+        }
+        if (::featureStatus.isInitialized) {
+            val parts = listOfNotNull(
+                st.featureErrorText.takeIf { it.isNotBlank() },
+                st.lastCrashText.takeIf { it.isNotBlank() }?.let { "前回のクラッシュ: $it" },
+            )
+            featureStatus.text = if (parts.isEmpty()) "問題なし" else parts.joinToString("\n")
         }
         tokenStatus.text = if (st.hasSdkToken) getString(R.string.settings_token_registered) else getString(R.string.settings_token_unregistered)
         pairStatus.text = st.bleName + " • " + if (st.isPaired) st.linkStatusText else getString(R.string.settings_pair_disconnected)

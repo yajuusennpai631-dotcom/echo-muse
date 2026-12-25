@@ -42,6 +42,9 @@ internal class FacePresenceWatcher(
     var watching: Boolean = false
         private set
 
+    private val lock = Any()
+    @Volatile private var failureCooldownUntilMs = 0L
+
     /** True when the front camera reports a usable face-detect mode. */
     fun isSupported(): Boolean {
         val manager = context.getSystemService(CameraManager::class.java) ?: return false
@@ -55,7 +58,14 @@ internal class FacePresenceWatcher(
     }
 
     fun start() {
+        synchronized(lock) { startLocked() }
+    }
+
+    private fun startLocked() {
         if (watching) return
+        // After a camera error, back off instead of retrying every tick and
+        // fighting whoever else holds the camera.
+        if (System.currentTimeMillis() < failureCooldownUntilMs) return
         if (context.checkSelfPermission(android.Manifest.permission.CAMERA) !=
             PackageManager.PERMISSION_GRANTED
         ) {
@@ -121,7 +131,7 @@ internal class FacePresenceWatcher(
 
                             override fun onConfigureFailed(s: CameraCaptureSession) {
                                 s.close()
-                                stop()
+                                failAndStop()
                             }
                         },
                         handler,
@@ -130,23 +140,35 @@ internal class FacePresenceWatcher(
 
                 override fun onDisconnected(camera: CameraDevice) {
                     camera.close()
-                    stop()
+                    failAndStop()
                 }
 
                 override fun onError(camera: CameraDevice, error: Int) {
                     camera.close()
-                    stop()
+                    failAndStop()
                 }
             }, handler)
         } catch (e: SecurityException) {
-            stop()
+            failAndStop()
         } catch (e: CameraAccessException) {
             Log.w(TAG, "face watch camera unavailable", e)
-            stop()
+            failAndStop()
+        } catch (e: Exception) {
+            Log.w(TAG, "face watch start failed", e)
+            failAndStop()
         }
     }
 
+    private fun failAndStop() {
+        failureCooldownUntilMs = System.currentTimeMillis() + FAILURE_COOLDOWN_MS
+        stop()
+    }
+
     fun stop() {
+        synchronized(lock) { stopLocked() }
+    }
+
+    private fun stopLocked() {
         val wasWatching = watching
         watching = false
         try {
@@ -187,7 +209,10 @@ internal class FacePresenceWatcher(
                 val cx = (face.bounds.centerX() - activeArray.left).toFloat() / activeArray.width()
                 val cy = (face.bounds.centerY() - activeArray.top).toFloat() / activeArray.height()
                 if (tracker.onSample(now, cx.coerceIn(0f, 1f), cy.coerceIn(0f, 1f))) {
-                    onWave()
+                    try {
+                        onWave()
+                    } catch (_: Exception) {
+                    }
                 }
             }
         }
@@ -225,6 +250,7 @@ internal class FacePresenceWatcher(
 
     private companion object {
         const val TAG = "EchoMuse"
+        const val FAILURE_COOLDOWN_MS = 30_000L
         const val PREVIEW_WIDTH = 320
         const val PREVIEW_HEIGHT = 240
     }

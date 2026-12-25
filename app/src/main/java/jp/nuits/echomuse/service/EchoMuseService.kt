@@ -206,6 +206,10 @@ data class EchoMuseUiState(
     val videoTransport: String = "",
     val errorSeverity: ErrorSeverity = ErrorSeverity.NONE,
     val errorMessage: String = "",
+    /** Last feature that failed and was switched off automatically. */
+    val featureErrorText: String = "",
+    /** Summary of the previous process crash, if one was recorded. */
+    val lastCrashText: String = "",
     val setupOverrideStep: Int? = null,
     val postHangupGuardUntilElapsedMs: Long = 0L,
 ) {
@@ -464,6 +468,11 @@ A smart display / spare phone running Echo Muse with local Hey Muse wake-word de
 
     fun initialize(context: Context) {
         val ctx = context.applicationContext
+        CrashLog.install(ctx)
+        val crashSummary = CrashLog.summary(ctx)
+        if (crashSummary.isNotEmpty() && _state.value.lastCrashText != crashSummary) {
+            _state.update { it.copy(lastCrashText = crashSummary) }
+        }
         synchronized(this) {
             if (appContext == null) {
                 appContext = ctx
@@ -671,16 +680,49 @@ A smart display / spare phone running Echo Muse with local Hey Muse wake-word de
         _state.update { it.copy(nightDimEnabled = !it.nightDimEnabled) }
     }
 
+    @Volatile
+    private var lastCameraWatchEnabled: CameraWatchOwner = CameraWatchOwner.NONE
+
+    /**
+     * Runs one feature's start/stop work. A failure switches only that
+     * feature off and records the reason for the settings screen, instead
+     * of taking the whole app down.
+     */
+    private fun safeFeature(name: String, disable: (EchoMuseUiState) -> EchoMuseUiState, block: () -> Unit) {
+        try {
+            block()
+        } catch (e: Exception) {
+            Log.w(TAG, "feature $name failed, disabling it", e)
+            _state.update {
+                disable(it).copy(
+                    featureErrorText = "$name を止めたよ: ${e.message ?: e.javaClass.simpleName}",
+                )
+            }
+            persistFeatures()
+        }
+    }
+
     fun setFaceReactionEnabled(enabled: Boolean) {
-        _state.update { it.copy(faceReactionEnabled = enabled) }
+        if (enabled) lastCameraWatchEnabled = CameraWatchOwner.FACE
+        _state.update {
+            it.copy(
+                faceReactionEnabled = enabled,
+                // Face and motion share the front camera; last enabled wins.
+                motionWatchEnabled = if (enabled) false else it.motionWatchEnabled,
+            )
+        }
         persistFeatures()
-        if (!enabled) faceWatcher?.stop()
+        safeFeature("顔反応", { it.copy(faceReactionEnabled = false) }) {
+            if (enabled) motionWatcher?.stop() else faceWatcher?.stop()
+        }
     }
 
     fun setAutoBrightnessEnabled(enabled: Boolean) {
         _state.update { it.copy(autoBrightnessEnabled = enabled) }
         persistFeatures()
-        if (!enabled) unregisterLightSensor()
+        safeFeature("自動調光", { it.copy(autoBrightnessEnabled = false) }) {
+            if (!enabled) unregisterLightSensor()
+        }
     }
 
     fun setReducedMotionEnabled(enabled: Boolean) {
@@ -691,7 +733,9 @@ A smart display / spare phone running Echo Muse with local Hey Muse wake-word de
     fun setBackgroundKeepAwakeEnabled(enabled: Boolean) {
         _state.update { it.copy(backgroundKeepAwakeEnabled = enabled) }
         persistFeatures()
-        if (!enabled) releaseStandbyWakeLock()
+        safeFeature("画面オフ常駐", { it.copy(backgroundKeepAwakeEnabled = false) }) {
+            if (!enabled) releaseStandbyWakeLock()
+        }
     }
 
     // --- Extra features: notifications, power/wifi, sensors, motion, BLE ---
@@ -744,19 +788,33 @@ A smart display / spare phone running Echo Muse with local Hey Muse wake-word de
     fun setSensorReactionEnabled(enabled: Boolean) {
         _state.update { it.copy(sensorReactionEnabled = enabled) }
         persistFeatures()
-        if (!enabled) sensorReactions?.stop()
+        safeFeature("センサー反応", { it.copy(sensorReactionEnabled = false) }) {
+            if (!enabled) sensorReactions?.stop()
+        }
     }
 
     fun setTtsReadoutEnabled(enabled: Boolean) {
         _state.update { it.copy(ttsReadoutEnabled = enabled) }
         persistFeatures()
-        if (enabled) appContext?.let { tts(it).ensureInit() }
+        if (enabled) {
+            safeFeature("読み上げ", { it.copy(ttsReadoutEnabled = false) }) {
+                appContext?.let { tts(it).ensureInit() }
+            }
+        }
     }
 
     fun setMotionWatchEnabled(enabled: Boolean) {
-        _state.update { it.copy(motionWatchEnabled = enabled) }
+        if (enabled) lastCameraWatchEnabled = CameraWatchOwner.MOTION
+        _state.update {
+            it.copy(
+                motionWatchEnabled = enabled,
+                faceReactionEnabled = if (enabled) false else it.faceReactionEnabled,
+            )
+        }
         persistFeatures()
-        if (!enabled) motionWatcher?.stop()
+        safeFeature("動体検知", { it.copy(motionWatchEnabled = false) }) {
+            if (enabled) faceWatcher?.stop() else motionWatcher?.stop()
+        }
     }
 
     fun cycleMotionSensitivity() {
@@ -767,7 +825,9 @@ A smart display / spare phone running Echo Muse with local Hey Muse wake-word de
     fun setBlePresenceEnabled(enabled: Boolean) {
         _state.update { it.copy(blePresenceEnabled = enabled) }
         persistFeatures()
-        if (!enabled) blePresence?.stop()
+        safeFeature("BLE在室検知", { it.copy(blePresenceEnabled = false) }) {
+            if (!enabled) blePresence?.stop()
+        }
     }
 
     fun setBleTarget(target: String) {
@@ -820,13 +880,25 @@ A smart display / spare phone running Echo Muse with local Hey Muse wake-word de
                 body = entry.text,
             )
         }
-        if (st.notifForwardEnabled) {
+        if (st.notifForwardEnabled && notificationForwardAllowed(entry.packageName)) {
             sendChatToSelected(
                 "端末に通知が来たよ。${entry.appLabel}: ${entry.title} ${entry.text}".trim()
             )
         }
         if (st.ttsReadoutEnabled) {
             appContext?.let { tts(it).speak("${entry.appLabel}から通知です。${entry.title}") }
+        }
+    }
+
+    private val lastNotifForwardMs = mutableMapOf<String, Long>()
+
+    /** At most one forwarded notification per app per 30s, to avoid floods. */
+    private fun notificationForwardAllowed(packageName: String): Boolean {
+        val now = System.currentTimeMillis()
+        synchronized(lastNotifForwardMs) {
+            if (now - (lastNotifForwardMs[packageName] ?: 0L) < 30_000L) return false
+            lastNotifForwardMs[packageName] = now
+            return true
         }
     }
 
@@ -962,7 +1034,7 @@ A smart display / spare phone running Echo Muse with local Hey Muse wake-word de
     }
 
     /** Per-second upkeep for the extra watchers. */
-    private fun extraFeatureTick(ctx: Context, st: EchoMuseUiState) {
+    private fun extraFeatureTickGuarded(ctx: Context, st: EchoMuseUiState) {
         // Hardware status for settings/health.
         val nfc = android.nfc.NfcAdapter.getDefaultAdapter(ctx)
         val usbHost = ctx.packageManager.hasSystemFeature(
@@ -982,8 +1054,10 @@ A smart display / spare phone running Echo Muse with local Hey Muse wake-word de
             }
         }
         onPowerWifiEvents(ctx, st)
-        // Sensors (proximity/accel reactions + pressure display).
-        if (st.sensorReactionEnabled || st.pressureHpa < 0f) {
+        // Sensors (proximity/accel reactions + pressure display). Only
+        // while enabled: the old "pressure not read yet" condition kept
+        // listeners registered forever on devices without a barometer.
+        if (st.sensorReactionEnabled) {
             if (sensorReactions == null) {
                 sensorReactions = SensorReactions(
                     ctx,
@@ -1009,7 +1083,9 @@ A smart display / spare phone running Echo Muse with local Hey Muse wake-word de
             sensorReactions?.stop()
         }
         // Motion watch (standby only, never during a call or snapshot).
-        val shouldMotionWatch = st.motionWatchEnabled &&
+        val shouldMotionWatch = CameraWatchArbiter.resolve(
+            st.faceReactionEnabled, st.motionWatchEnabled, lastCameraWatchEnabled,
+        ) == CameraWatchOwner.MOTION &&
             st.effectiveStage == ScreenStage.STANDBY &&
             st.isPaired &&
             !cameraMutex.isLocked &&
@@ -1088,7 +1164,8 @@ A smart display / spare phone running Echo Muse with local Hey Muse wake-word de
                 dashboard = dashboard,
                 notices = NoticeMath.prune(notices, System.currentTimeMillis()),
                 timers = timers.sortedBy { t -> t.triggerAtMs },
-                faceReactionEnabled = prefs.getBoolean("face_reaction", false),
+                faceReactionEnabled = prefs.getBoolean("face_reaction", false) &&
+                    !prefs.getBoolean("motion_watch", false),
                 autoBrightnessEnabled = prefs.getBoolean("auto_brightness", true),
                 reducedMotionEnabled = prefs.getBoolean("reduced_motion", false),
                 backgroundKeepAwakeEnabled = prefs.getBoolean("background_keep_awake", true),
@@ -1098,6 +1175,8 @@ A smart display / spare phone running Echo Muse with local Hey Muse wake-word de
                 powerReportEnabled = prefs.getBoolean("power_report", true),
                 sensorReactionEnabled = prefs.getBoolean("sensor_reaction", false),
                 ttsReadoutEnabled = prefs.getBoolean("tts_readout", false),
+                // Legacy prefs may have face+motion both on; motion wins so
+                // the two never fight over the front camera after an update.
                 motionWatchEnabled = prefs.getBoolean("motion_watch", false),
                 motionSensitivity = prefs.getInt("motion_sensitivity", 2),
                 blePresenceEnabled = prefs.getBoolean("ble_presence", false),
@@ -1196,13 +1275,16 @@ A smart display / spare phone running Echo Muse with local Hey Muse wake-word de
         }
         // Background residency: wake lock + battery/notification status.
         updateBackgroundResident(ctx, st)
-        extraFeatureTick(ctx, st)
+        safeFeature("追加機能", { it }) { extraFeatureTickGuarded(ctx, st) }
         // Ambient-light sensor follows its setting.
         if (st.autoBrightnessEnabled && lightListener == null) registerLightSensor(ctx)
         if (!st.autoBrightnessEnabled && lightListener != null) unregisterLightSensor()
         // Face watch only on standby, only when enabled, never during a call
         // or while a snapshot is using the camera.
-        val shouldWatch = st.faceReactionEnabled &&
+        val cameraOwner = CameraWatchArbiter.resolve(
+            st.faceReactionEnabled, st.motionWatchEnabled, lastCameraWatchEnabled,
+        )
+        val shouldWatch = cameraOwner == CameraWatchOwner.FACE &&
             st.effectiveStage == ScreenStage.STANDBY &&
             st.isPaired &&
             !cameraMutex.isLocked &&
@@ -3262,6 +3344,7 @@ A smart display / spare phone running Echo Muse with local Hey Muse wake-word de
         }
         try {
             faceWatcher?.stop()
+            motionWatcher?.stop()
             setCameraStatus(s(R.string.camera_taking, "Taking a photo…"))
             val photo = CameraSnapshotCapture(ctx).capture(front)
             if (store?.matchesPairing(ownerKey) != true) {
