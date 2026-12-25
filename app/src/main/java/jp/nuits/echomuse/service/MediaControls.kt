@@ -10,8 +10,40 @@ import android.service.notification.NotificationListenerService
 import jp.nuits.muse.protocol.CommandFailure
 import org.json.JSONObject
 
-// Android grants session access to enabled notification listeners. No notification callbacks are needed.
-class MediaAccessService : NotificationListenerService()
+/**
+ * Android grants session access to enabled notification listeners. The same
+ * listener also feeds the notification inbox: only user-whitelisted apps,
+ * and anything that looks like an auth code is dropped on-device.
+ */
+class MediaAccessService : NotificationListenerService() {
+    override fun onNotificationPosted(sbn: android.service.notification.StatusBarNotification?) {
+        val notification = sbn?.notification ?: return
+        val packageName = sbn.packageName ?: return
+        if (packageName == this.packageName) return
+        val prefs = getSharedPreferences("echo_muse_features", Context.MODE_PRIVATE)
+        val whitelist = prefs.getStringSet("notif_whitelist", emptySet()).orEmpty()
+        if (packageName !in whitelist) return
+        val extras = notification.extras
+        val title = extras?.getCharSequence(android.app.Notification.EXTRA_TITLE)
+            ?.toString().orEmpty()
+        val text = extras?.getCharSequence(android.app.Notification.EXTRA_TEXT)
+            ?.toString().orEmpty()
+        if (title.isBlank() && text.isBlank()) return
+        if (NotificationFilter.looksLikeAuthCode(title, text)) return
+        val (safeTitle, safeText) = NotificationFilter.sanitize(title, text)
+        val appLabel = NotificationFilter.WHITELIST_APPS
+            .firstOrNull { it.first == packageName }?.second ?: packageName
+        NotificationInbox.add(
+            InboxNotification(
+                packageName = packageName,
+                appLabel = appLabel,
+                title = safeTitle,
+                text = safeText,
+                postedAtMs = sbn.postTime,
+            )
+        )
+    }
+}
 
 internal object MediaControls {
     val descriptions = mapOf(

@@ -58,6 +58,9 @@ class DeviceControlsTest {
         assertTrue(guide.contains("display.notice"))
         assertTrue(guide.contains("timer.set"))
         assertTrue(guide.contains("alarm.set"))
+        assertTrue(guide.contains("qr.scan"))
+        assertTrue(guide.contains("screen.capture"))
+        assertTrue(guide.contains("torch.set"))
 
         val names = dummyCommands().map { it.name }.toSet()
         assertEquals(
@@ -81,6 +84,11 @@ class DeviceControlsTest {
                 "media.next",
                 "media.previous",
                 "media.now_playing",
+                "qr.scan", "screen.capture",
+                "notifications.list", "torch.set", "gadget.vibrate", "gadget.find",
+                "app.launch", "browser.open", "dnd.set", "tts.speak",
+                "clipboard.set", "clipboard.get", "usb.list", "nfc.status",
+                "speech.status",
             ),
             names,
         )

@@ -12,8 +12,8 @@ android {
         applicationId = "jp.nuits.echomuse"
         minSdk = 30
         targetSdk = 34
-        versionCode = 6
-        versionName = "0.1.5-all"
+        versionCode = 8
+        versionName = "0.2.0-full"
         buildConfigField("String", "MUSE_GADGET_SDK_VERSION", "\"$museGadgetSdkVersion\"")
     }
 
@@ -61,6 +61,8 @@ dependencies {
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.11.0")
     implementation("com.github.nuitsjp.muse-gadget-android:media-rtc:$museGadgetSdkVersion")
     implementation("com.github.nuitsjp.muse-gadget-android:wakeword:$museGadgetSdkVersion")
+    // QR/barcode decoding. ZXing core is Apache-2.0, no Play services needed.
+    implementation("com.google.zxing:core:3.5.3")
 
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.json:json:20240303")

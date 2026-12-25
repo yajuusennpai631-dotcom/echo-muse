@@ -65,6 +65,9 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import jp.nuits.echomuse.service.BackgroundStatus
+import jp.nuits.echomuse.service.NotificationFilter
+import jp.nuits.echomuse.service.ScreenCapture
 import jp.nuits.echomuse.service.CallPhase
 import jp.nuits.echomuse.service.CommandPermissions
 import jp.nuits.echomuse.service.EchoMuseRuntime
@@ -338,6 +341,26 @@ class MainActivity : Activity() {
     private lateinit var faceSwitch: android.widget.Switch
     private lateinit var autoBrightnessSwitch: android.widget.Switch
     private lateinit var reducedMotionSwitch: android.widget.Switch
+    private lateinit var keepAwakeSwitch: android.widget.Switch
+    private lateinit var batteryOptStatus: TextView
+    private lateinit var batteryOptButton: TextView
+    private lateinit var notificationStatus: TextView
+    private lateinit var notificationButton: TextView
+    private lateinit var notifCardSwitch: android.widget.Switch
+    private lateinit var notifForwardSwitch: android.widget.Switch
+    private lateinit var powerReportSwitch: android.widget.Switch
+    private lateinit var sensorSwitch: android.widget.Switch
+    private lateinit var ttsReadoutSwitch: android.widget.Switch
+    private lateinit var motionSwitch: android.widget.Switch
+    private lateinit var bleSwitch: android.widget.Switch
+    private lateinit var notifAppButtons: Map<String, TextView>
+    private lateinit var motionSensitivityButton: TextView
+    private lateinit var bleTargetStatus: TextView
+    private lateinit var nfcStatus: TextView
+    private lateinit var usbStatus: TextView
+    private lateinit var dndStatus: TextView
+    private lateinit var dndButton: TextView
+    private lateinit var speechStatus: TextView
     private lateinit var chatButton: TextView
     private lateinit var chatLabel: TextView
     private var chatDialog: AlertDialog? = null
@@ -360,6 +383,8 @@ class MainActivity : Activity() {
         private val TIME_FMT = DateTimeFormatter.ofPattern("HH:mm")
         private const val REQ_PERMISSIONS = 2001
         private const val REQ_CAMERA_PERMISSION = 2002
+        private const val REQ_SCREEN_CAPTURE = 2003
+        private const val REQ_HOME_ROLE = 2004
         private const val PREFS_NAME = "echo_muse_ui"
         private const val PREF_BACKGROUND = "background_mode"
     }
@@ -379,6 +404,7 @@ class MainActivity : Activity() {
         applyImmersiveFullscreen()
         window.decorView.post { applyImmersiveFullscreen() }
         requestRuntimePermissionsIfNeeded()
+        handleExtraIntent(intent)
 
         uiScope.launch {
             EchoMuseRuntime.state.collect { st ->
@@ -402,8 +428,127 @@ class MainActivity : Activity() {
 
     override fun onNewIntent(intent: Intent?) {
         super.onNewIntent(intent)
+        setIntent(intent)
         ensureScreenUnlockedAndAwake()
         applyImmersiveFullscreen()
+        handleExtraIntent(intent)
+    }
+
+    /** Screen-capture consent and local speech recognition entry points. */
+    private fun handleExtraIntent(intent: Intent?) {
+        if (intent?.getBooleanExtra(ScreenCapture.EXTRA_REQUEST, false) == true) {
+            try {
+                @Suppress("DEPRECATION")
+                startActivityForResult(ScreenCapture.consentIntent(this), REQ_SCREEN_CAPTURE)
+            } catch (_: Exception) {
+                ScreenCapture.storeConsent(RESULT_CANCELED, null)
+            }
+        }
+        if (intent?.getBooleanExtra(ScreenCapture.EXTRA_SPEECH, false) == true) {
+            startLocalSpeechRecognition()
+        }
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == REQ_SCREEN_CAPTURE) {
+            ScreenCapture.storeConsent(resultCode, data)
+        }
+    }
+
+    /** Short on-device speech command; the result goes to the selected chat. */
+    private fun startLocalSpeechRecognition() {
+        if (!android.speech.SpeechRecognizer.isRecognitionAvailable(this)) {
+            EchoMuseRuntime.showNoticeCard(
+                "speech", getString(R.string.settings_row_speech),
+                getString(R.string.settings_speech_ng),
+            )
+            return
+        }
+        val recognizer = android.speech.SpeechRecognizer.createSpeechRecognizer(this)
+        recognizer.setRecognitionListener(object : android.speech.RecognitionListener {
+            override fun onResults(results: Bundle?) {
+                val text = results
+                    ?.getStringArrayList(android.speech.SpeechRecognizer.RESULTS_RECOGNITION)
+                    ?.firstOrNull().orEmpty()
+                if (text.isNotBlank()) {
+                    EchoMuseRuntime.showNoticeCard("speech", "聞き取ったよ", text)
+                    EchoMuseRuntime.sendChatToSelected("端末で聞き取ったよ: $text")
+                }
+                recognizer.destroy()
+            }
+            override fun onError(error: Int) {
+                EchoMuseRuntime.showNoticeCard(
+                    "speech", getString(R.string.settings_row_speech),
+                    "聞き取れなかったよ (error $error)",
+                )
+                recognizer.destroy()
+            }
+            override fun onReadyForSpeech(params: Bundle?) = Unit
+            override fun onBeginningOfSpeech() = Unit
+            override fun onRmsChanged(rmsdB: Float) = Unit
+            override fun onBufferReceived(buffer: ByteArray?) = Unit
+            override fun onEndOfSpeech() = Unit
+            override fun onPartialResults(partialResults: Bundle?) = Unit
+            override fun onEvent(eventType: Int, params: Bundle?) = Unit
+        })
+        val intent = Intent(android.speech.RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+            putExtra(
+                android.speech.RecognizerIntent.EXTRA_LANGUAGE_MODEL,
+                android.speech.RecognizerIntent.LANGUAGE_MODEL_FREE_FORM,
+            )
+            putExtra(android.speech.RecognizerIntent.EXTRA_LANGUAGE, "ja-JP")
+            putExtra(android.speech.RecognizerIntent.EXTRA_MAX_RESULTS, 1)
+        }
+        try {
+            recognizer.startListening(intent)
+        } catch (_: Exception) {
+            recognizer.destroy()
+        }
+    }
+
+    /** NFC reader mode: tags switch study/sleep/normal modes. */
+    private fun enableNfcReader() {
+        val adapter = android.nfc.NfcAdapter.getDefaultAdapter(this) ?: return
+        try {
+            adapter.enableReaderMode(
+                this,
+                { tag ->
+                    val ndef = android.nfc.tech.Ndef.get(tag)
+                    var text: String? = null
+                    try {
+                        ndef?.connect()
+                        val message = ndef?.ndefMessage
+                        val record = message?.records?.firstOrNull()
+                        if (record != null) {
+                            val payload = record.payload
+                            text = if (payload.isNotEmpty() && record.tnf == android.nfc.NdefRecord.TNF_WELL_KNOWN) {
+                                val langLen = payload[0].toInt() and 0x3F
+                                String(payload, 1 + langLen, payload.size - 1 - langLen, Charsets.UTF_8)
+                            } else {
+                                String(payload, Charsets.UTF_8)
+                            }
+                        }
+                    } catch (_: Exception) {
+                    } finally {
+                        try {
+                            ndef?.close()
+                        } catch (_: Exception) {
+                        }
+                    }
+                    val tagId = tag.id.joinToString("") { "%02x".format(it) }
+                    runOnUiThread { EchoMuseRuntime.onNfcTag(text, tagId) }
+                },
+                android.nfc.NfcAdapter.FLAG_READER_NFC_A or
+                    android.nfc.NfcAdapter.FLAG_READER_NFC_B or
+                    android.nfc.NfcAdapter.FLAG_READER_NFC_F or
+                    android.nfc.NfcAdapter.FLAG_READER_NFC_V or
+                    android.nfc.NfcAdapter.FLAG_READER_SKIP_NDEF_CHECK,
+                null,
+            )
+        } catch (_: Exception) {
+        }
     }
 
     private fun ensureScreenUnlockedAndAwake() {
@@ -416,6 +561,8 @@ class MainActivity : Activity() {
     override fun onResume() {
         super.onResume()
         resumed = true
+        EchoMuseRuntime.activityResumed = true
+        enableNfcReader()
         renderState(EchoMuseRuntime.state.value)
         applyImmersiveFullscreen()
         EchoMuseRuntime.refreshPermissions()
@@ -525,6 +672,11 @@ class MainActivity : Activity() {
     override fun onPause() {
         EchoMuseRuntime.commandPermissions.openSettings = null
         resumed = false
+        EchoMuseRuntime.activityResumed = false
+        try {
+            android.nfc.NfcAdapter.getDefaultAdapter(this)?.disableReaderMode(this)
+        } catch (_: Exception) {
+        }
         super.onPause()
         walk.stop()
         stopCallSway()
@@ -556,6 +708,12 @@ class MainActivity : Activity() {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 add(Manifest.permission.BLUETOOTH_ADVERTISE)
                 add(Manifest.permission.BLUETOOTH_CONNECT)
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                add(Manifest.permission.POST_NOTIFICATIONS)
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                add(Manifest.permission.BLUETOOTH_SCAN)
             }
         }
         val needed = required.filter { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
@@ -837,6 +995,13 @@ class MainActivity : Activity() {
             setOnClickListener { standbyPrimaryCard.performClick() }
         }
         panel.place(talk, margin, h - dp(104), w - margin * 2, dp(64))
+        val appsButton = label(getString(R.string.standby_apps), 15, true).apply {
+            background = roundedBg(0x12FFFFFF, dp(24).toFloat(), 0x2BFFFFFF, 1)
+            setPadding(dp(18), 0, dp(18), 0)
+            gravity = Gravity.CENTER
+            setOnClickListener { showAppList() }
+        }
+        panel.place(appsButton, margin, h - dp(164), dp(110), dp(48))
         // Wander bounds keep the portrait inside the stage: clear of the
         // header above, the clock below, and the screen edges sideways.
         val maxDx = ((w - portraitSize) / 2 - dp(10)).coerceAtLeast(0).toFloat()
@@ -1046,6 +1211,36 @@ class MainActivity : Activity() {
         place(actions, margin, h - dp(168), w - margin * 2, dp(140))
     }
 
+    /** Minimal app drawer for kiosk/home use; launching stays optional. */
+    private fun showAppList() {
+        val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+        val apps = try {
+            packageManager.queryIntentActivities(intent, 0)
+                .filter { it.activityInfo.packageName != packageName }
+                .sortedBy { it.loadLabel(packageManager).toString() }
+                .take(40)
+        } catch (_: Exception) {
+            emptyList()
+        }
+        if (apps.isEmpty()) return
+        val labels = apps.map { it.loadLabel(packageManager).toString() }.toTypedArray()
+        AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+            .setTitle(getString(R.string.standby_apps))
+            .setItems(labels) { _, which ->
+                val info = apps[which].activityInfo
+                try {
+                    startActivity(
+                        Intent(Intent.ACTION_MAIN)
+                            .addCategory(Intent.CATEGORY_LAUNCHER)
+                            .setClassName(info.packageName, info.name)
+                            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    )
+                } catch (_: Exception) {
+                }
+            }
+            .show()
+    }
+
     private fun buildSettingsOverlay() = FrameLayout(this).apply {
         val overlay = this
         setBackgroundColor(0xFF11172E.toInt())
@@ -1159,6 +1354,210 @@ class MainActivity : Activity() {
             EchoMuseRuntime.setReducedMotionEnabled(it)
         }
         row(getString(R.string.settings_row_reduced_motion)).addView(reducedMotionSwitch, dp(72), dp(52))
+        // Background residency: battery-optimization exemption, notification
+        // permission, and the screen-off wake lock. Status text and its
+        // action stack vertically so a portrait phone stays uncrowded.
+        fun statusBlock(
+            titleRes: Int,
+            actionRes: Int,
+            action: () -> Unit,
+        ): Pair<TextView, TextView> {
+            val controls = row(getString(titleRes))
+            controls.orientation = LinearLayout.VERTICAL
+            controls.gravity = Gravity.START
+            val status = label("", 15).apply {
+                setTextColor(0xFFB4C1DF.toInt())
+                gravity = Gravity.START or Gravity.CENTER_VERTICAL
+                maxLines = 3
+            }
+            controls.addView(status, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+            val button = controls.option(getString(actionRes)) { action() }.apply {
+                (layoutParams as LinearLayout.LayoutParams).topMargin = dp(10)
+            }
+            return status to button
+        }
+        val batteryBlock = statusBlock(
+            R.string.settings_row_background_resident,
+            R.string.settings_background_battery_action,
+        ) {
+            try {
+                startActivity(BackgroundStatus.batteryOptimizationRequestIntent(this@MainActivity))
+            } catch (_: Exception) {
+                try {
+                    startActivity(BackgroundStatus.batteryOptimizationListIntent())
+                } catch (_: Exception) {
+                }
+            }
+        }
+        batteryOptStatus = batteryBlock.first
+        batteryOptButton = batteryBlock.second
+        val notificationBlock = statusBlock(
+            R.string.settings_row_notifications,
+            R.string.settings_notifications_action,
+        ) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) !=
+                PackageManager.PERMISSION_GRANTED
+            ) {
+                requestPermissions(
+                    arrayOf(Manifest.permission.POST_NOTIFICATIONS),
+                    REQ_PERMISSIONS,
+                )
+            } else {
+                try {
+                    startActivity(BackgroundStatus.notificationSettingsIntent(this@MainActivity))
+                } catch (_: Exception) {
+                }
+            }
+        }
+        notificationStatus = notificationBlock.first
+        notificationButton = notificationBlock.second
+        keepAwakeSwitch = featureSwitch(getString(R.string.settings_row_keep_awake)) {
+            EchoMuseRuntime.setBackgroundKeepAwakeEnabled(it)
+        }
+        val keepAwakeControls = row(getString(R.string.settings_row_keep_awake))
+        keepAwakeControls.orientation = LinearLayout.VERTICAL
+        keepAwakeControls.gravity = Gravity.START
+        keepAwakeControls.addView(keepAwakeSwitch, dp(72), dp(52))
+        keepAwakeControls.addView(
+            label(getString(R.string.settings_keep_awake_note), 14).apply {
+                setTextColor(0xFFB4C1DF.toInt())
+                gravity = Gravity.START or Gravity.CENTER_VERTICAL
+                maxLines = 3
+            },
+            LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(6) },
+        )
+        // --- Extra features section ---
+        val notifApps = row(getString(R.string.settings_row_notif_apps))
+        notifApps.orientation = LinearLayout.VERTICAL
+        notifApps.gravity = Gravity.START
+        val notifAppRow1 = LinearLayout(context).apply { gravity = Gravity.CENTER_VERTICAL }
+        val notifAppRow2 = LinearLayout(context).apply { gravity = Gravity.CENTER_VERTICAL }
+        notifApps.addView(notifAppRow1)
+        notifApps.addView(
+            notifAppRow2,
+            LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(10) },
+        )
+        notifAppButtons = NotificationFilter.WHITELIST_APPS.mapIndexed { index, (pkg, label) ->
+            val parent = if (index < 3) notifAppRow1 else notifAppRow2
+            pkg to parent.option(label) {
+                val current = EchoMuseRuntime.state.value.notifWhitelist
+                EchoMuseRuntime.setNotifWhitelistApp(pkg, pkg !in current)
+            }
+        }.toMap()
+        notifCardSwitch = featureSwitch(getString(R.string.settings_row_notif_card)) {
+            EchoMuseRuntime.setNotifCardEnabled(it)
+        }
+        row(getString(R.string.settings_row_notif_card)).addView(notifCardSwitch, dp(72), dp(52))
+        notifForwardSwitch = featureSwitch(getString(R.string.settings_row_notif_forward)) {
+            EchoMuseRuntime.setNotifForwardEnabled(it)
+        }
+        row(getString(R.string.settings_row_notif_forward)).addView(notifForwardSwitch, dp(72), dp(52))
+        powerReportSwitch = featureSwitch(getString(R.string.settings_row_power_report)) {
+            EchoMuseRuntime.setPowerReportEnabled(it)
+        }
+        row(getString(R.string.settings_row_power_report)).addView(powerReportSwitch, dp(72), dp(52))
+        sensorSwitch = featureSwitch(getString(R.string.settings_row_sensor)) {
+            EchoMuseRuntime.setSensorReactionEnabled(it)
+        }
+        row(getString(R.string.settings_row_sensor)).addView(sensorSwitch, dp(72), dp(52))
+        ttsReadoutSwitch = featureSwitch(getString(R.string.settings_row_tts_readout)) {
+            EchoMuseRuntime.setTtsReadoutEnabled(it)
+        }
+        row(getString(R.string.settings_row_tts_readout)).addView(ttsReadoutSwitch, dp(72), dp(52))
+        motionSwitch = featureSwitch(getString(R.string.settings_row_motion)) {
+            EchoMuseRuntime.setMotionWatchEnabled(it)
+        }
+        val motionControls = row(getString(R.string.settings_row_motion))
+        motionControls.addView(motionSwitch, dp(72), dp(52))
+        motionSensitivityButton = motionControls.option("") {
+            EchoMuseRuntime.cycleMotionSensitivity()
+        }
+        bleSwitch = featureSwitch(getString(R.string.settings_row_ble)) {
+            EchoMuseRuntime.setBlePresenceEnabled(it)
+        }
+        val bleControls = row(getString(R.string.settings_row_ble))
+        bleControls.orientation = LinearLayout.VERTICAL
+        bleControls.gravity = Gravity.START
+        bleControls.addView(bleSwitch, dp(72), dp(52))
+        bleTargetStatus = label("", 15).apply {
+            setTextColor(0xFFB4C1DF.toInt())
+            gravity = Gravity.START or Gravity.CENTER_VERTICAL
+            maxLines = 2
+        }
+        bleControls.addView(
+            bleTargetStatus,
+            LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(6) },
+        )
+        bleControls.option(getString(R.string.settings_ble_target_action)) {
+            val input = android.widget.EditText(context).apply {
+                setText(EchoMuseRuntime.state.value.bleTarget)
+                hint = "Pixel / AA:BB:CC:DD:EE:FF"
+                setTextColor(Color.WHITE)
+            }
+            AlertDialog.Builder(context, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                .setTitle(getString(R.string.settings_ble_target_action))
+                .setView(input)
+                .setPositiveButton(android.R.string.ok) { _, _ ->
+                    EchoMuseRuntime.setBleTarget(input.text.toString())
+                }
+                .setNegativeButton(android.R.string.cancel, null)
+                .show()
+        }.apply {
+            (layoutParams as LinearLayout.LayoutParams).topMargin = dp(10)
+        }
+        val nfcBlock = statusBlock(R.string.settings_row_nfc, R.string.settings_dnd_action) {
+            try {
+                startActivity(Intent(Settings.ACTION_NFC_SETTINGS))
+            } catch (_: Exception) {
+            }
+        }
+        nfcStatus = nfcBlock.first
+        val usbBlock = statusBlock(R.string.settings_row_usb, R.string.settings_dnd_action) {
+            try {
+                startActivity(Intent(Settings.ACTION_DEVICE_INFO_SETTINGS))
+            } catch (_: Exception) {
+            }
+        }
+        usbStatus = usbBlock.first
+        val dndBlock = statusBlock(
+            R.string.settings_row_dnd,
+            R.string.settings_dnd_action,
+        ) {
+            try {
+                startActivity(Intent(Settings.ACTION_NOTIFICATION_POLICY_ACCESS_SETTINGS))
+            } catch (_: Exception) {
+            }
+        }
+        dndStatus = dndBlock.first
+        dndButton = dndBlock.second
+        val homeBlock = statusBlock(
+            R.string.settings_row_home,
+            R.string.settings_home_action,
+        ) {
+            try {
+                val roleManager = getSystemService(android.app.role.RoleManager::class.java)
+                if (roleManager?.isRoleAvailable(android.app.role.RoleManager.ROLE_HOME) == true &&
+                    roleManager.isRoleHeld(android.app.role.RoleManager.ROLE_HOME) != true
+                ) {
+                    @Suppress("DEPRECATION")
+                    startActivityForResult(
+                        roleManager.createRequestRoleIntent(android.app.role.RoleManager.ROLE_HOME),
+                        REQ_HOME_ROLE,
+                    )
+                }
+            } catch (_: Exception) {
+            }
+        }
+        homeBlock.first.text = getString(R.string.settings_home_status)
+        val speechBlock = statusBlock(
+            R.string.settings_row_speech,
+            R.string.settings_speech_action,
+        ) {
+            overlay.visibility = View.GONE
+            startLocalSpeechRecognition()
+        }
+        speechStatus = speechBlock.first
         val pairing = row(getString(R.string.settings_row_pairing))
         pairStatus = label("", 15).apply {
             setTextColor(0xFFB4C1DF.toInt())
@@ -1481,7 +1880,12 @@ class MainActivity : Activity() {
         } else {
             ""
         }
-        cameraWatchView.visibility = if (st.cameraWatching) View.VISIBLE else View.GONE
+        cameraWatchView.visibility =
+            if (st.cameraWatching || st.motionWatching) View.VISIBLE else View.GONE
+        if (st.pressureHpa > 0f && batteryView.text.isNotEmpty()) {
+            batteryView.text = batteryView.text.toString() + "  " +
+                getString(R.string.standby_pressure, st.pressureHpa.toInt())
+        }
         if (st.faceWaveTick != lastWaveTick) {
             lastWaveTick = st.faceWaveTick
             if (st.faceWaveTick > 0L) playWave(st.reducedMotionEnabled)
@@ -1811,9 +2215,90 @@ class MainActivity : Activity() {
         if (::faceSwitch.isInitialized) faceSwitch.isChecked = st.faceReactionEnabled
         if (::autoBrightnessSwitch.isInitialized) autoBrightnessSwitch.isChecked = st.autoBrightnessEnabled
         if (::reducedMotionSwitch.isInitialized) reducedMotionSwitch.isChecked = st.reducedMotionEnabled
+        if (::keepAwakeSwitch.isInitialized) keepAwakeSwitch.isChecked = st.backgroundKeepAwakeEnabled
+        if (::batteryOptStatus.isInitialized) {
+            batteryOptStatus.text = getString(
+                if (st.batteryOptimizationIgnored) {
+                    R.string.settings_background_battery_ok
+                } else {
+                    R.string.settings_background_battery_ng
+                }
+            )
+            batteryOptButton.visibility =
+                if (st.batteryOptimizationIgnored) View.GONE else View.VISIBLE
+        }
+        if (::notificationStatus.isInitialized) {
+            notificationStatus.text = getString(
+                if (st.notificationsEnabled) {
+                    R.string.settings_notifications_ok
+                } else {
+                    R.string.settings_notifications_ng
+                }
+            )
+            notificationButton.visibility =
+                if (st.notificationsEnabled) View.GONE else View.VISIBLE
+        }
         sensitivityButtons.forEach { (level, button) -> button.selectOption(level == st.wakeSensitivity) }
         modeButtons.forEachIndexed { i, button -> button.selectOption((i == 1) == st.videoCallEnabled) }
         backgroundButtons.forEach { (mode, button) -> button.selectOption(mode == backgroundMode) }
+        if (::notifCardSwitch.isInitialized) notifCardSwitch.isChecked = st.notifCardEnabled
+        if (::notifForwardSwitch.isInitialized) notifForwardSwitch.isChecked = st.notifForwardEnabled
+        if (::powerReportSwitch.isInitialized) powerReportSwitch.isChecked = st.powerReportEnabled
+        if (::sensorSwitch.isInitialized) sensorSwitch.isChecked = st.sensorReactionEnabled
+        if (::ttsReadoutSwitch.isInitialized) ttsReadoutSwitch.isChecked = st.ttsReadoutEnabled
+        if (::motionSwitch.isInitialized) motionSwitch.isChecked = st.motionWatchEnabled
+        if (::bleSwitch.isInitialized) bleSwitch.isChecked = st.blePresenceEnabled
+        if (::notifAppButtons.isInitialized) {
+            notifAppButtons.forEach { (pkg, button) -> button.selectOption(pkg in st.notifWhitelist) }
+        }
+        if (::motionSensitivityButton.isInitialized) {
+            motionSensitivityButton.text =
+                getString(R.string.settings_motion_sensitivity) + " " + st.motionSensitivity
+        }
+        if (::bleTargetStatus.isInitialized) {
+            bleTargetStatus.text = if (st.bleTarget.isBlank()) {
+                getString(R.string.settings_ble_target_none)
+            } else {
+                st.bleTarget + if (st.blePresent) " (present)" else ""
+            }
+        }
+        if (::nfcStatus.isInitialized) {
+            nfcStatus.text = getString(
+                when {
+                    !st.nfcSupported -> R.string.settings_nfc_unsupported
+                    !st.nfcEnabled -> R.string.settings_nfc_off
+                    else -> R.string.settings_nfc_on
+                }
+            )
+        }
+        if (::usbStatus.isInitialized) {
+            usbStatus.text = if (!st.usbHostSupported) {
+                getString(R.string.settings_usb_unsupported)
+            } else {
+                val count = try {
+                    (getSystemService(android.hardware.usb.UsbManager::class.java)
+                        ?.deviceList?.size ?: 0)
+                } catch (_: Exception) {
+                    0
+                }
+                if (count == 0) getString(R.string.settings_usb_none) else "USB: $count"
+            }
+        }
+        if (::dndStatus.isInitialized) {
+            dndStatus.text = getString(
+                if (st.dndAccessGranted) R.string.settings_dnd_ok else R.string.settings_dnd_ng
+            )
+            dndButton.visibility = if (st.dndAccessGranted) View.GONE else View.VISIBLE
+        }
+        if (::speechStatus.isInitialized) {
+            speechStatus.text = getString(
+                if (android.speech.SpeechRecognizer.isRecognitionAvailable(this)) {
+                    R.string.settings_speech_ok
+                } else {
+                    R.string.settings_speech_ng
+                }
+            )
+        }
         tokenStatus.text = if (st.hasSdkToken) getString(R.string.settings_token_registered) else getString(R.string.settings_token_unregistered)
         pairStatus.text = st.bleName + " • " + if (st.isPaired) st.linkStatusText else getString(R.string.settings_pair_disconnected)
     }

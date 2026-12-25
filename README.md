@@ -18,6 +18,8 @@ This fork adapts Echo Muse for a spare Android phone used as a dedicated Muse te
 - `timer.set` / `alarm.set` / `timer.list` / `timer.cancel` device commands with a standby countdown
 - Ambient-light auto dimming for the standby screen
 - Call playback at the device-native sample rate with slightly reduced gain to avoid speaker distortion
+- Background residency: battery-optimization exemption shortcut, screen-off wake-word wake lock, boot/update restart with tap-to-resume fallback, recents-swipe survival, resident notification with standby/call status
+- Extra device commands: whitelisted notification inbox (auth codes filtered on-device), battery/Wi-Fi event reports, torch, vibrate, find-device beep, QR/barcode scan (ZXing core, Apache-2.0), app launch, browser open, Do Not Disturb, local TTS, clipboard, USB list, NFC tag modes, BLE presence, motion-watch snapshots, screen capture with consent, home-app (kiosk) shortcut and an apps button on standby
 
 ## Repository layout
 
