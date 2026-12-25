@@ -227,6 +227,12 @@
     <string name="settings_speech_ok">Available for short commands</string>
     <string name="settings_speech_ng">Not available on this device</string>
     <string name="settings_speech_action">Try it</string>
+    <string name="accessibility_service_label">Echo Muse app control</string>
+    <string name="accessibility_service_description">Lets Goma operate other apps only when you ask (tap, swipe, type). It never watches the screen on its own, never touches password fields, and refuses banking/payment apps. Irreversible buttons such as Send need your confirmation first.</string>
+    <string name="settings_row_accessibility">App control (accessibility)</string>
+    <string name="settings_accessibility_ok">Enabled. Operates only when asked; password fields and banking/payment apps are refused.</string>
+    <string name="settings_accessibility_ng">Not enabled yet. Turn on Echo Muse in accessibility settings to allow app control.</string>
+    <string name="settings_accessibility_action">Open accessibility settings</string>
     <string name="standby_apps">Apps</string>
     <string name="standby_pressure">%1$d hPa</string>
 </resources>

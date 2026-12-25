@@ -361,6 +361,7 @@ class MainActivity : Activity() {
     private lateinit var dndStatus: TextView
     private lateinit var dndButton: TextView
     private lateinit var speechStatus: TextView
+    private lateinit var accessibilityStatus: TextView
     private lateinit var featureStatus: TextView
     private var speechRecognizer: android.speech.SpeechRecognizer? = null
     private lateinit var chatButton: TextView
@@ -1571,6 +1572,16 @@ class MainActivity : Activity() {
             startLocalSpeechRecognition()
         }
         speechStatus = speechBlock.first
+        val accessibilityBlock = statusBlock(
+            R.string.settings_row_accessibility,
+            R.string.settings_accessibility_action,
+        ) {
+            try {
+                startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+            } catch (_: Exception) {
+            }
+        }
+        accessibilityStatus = accessibilityBlock.first.apply { maxLines = 6 }
         val featureRow = row("機能の状態")
         featureRow.orientation = LinearLayout.VERTICAL
         featureRow.gravity = Gravity.START
@@ -2320,6 +2331,26 @@ class MainActivity : Activity() {
                     R.string.settings_speech_ng
                 }
             )
+        }
+        if (::accessibilityStatus.isInitialized) {
+            val enabled = jp.nuits.echomuse.service.GomaAccessibilityService
+                .isEnabledInSettings(this)
+            val recent = jp.nuits.echomuse.service.AppControlLog.recent(this, 3)
+            val logText = if (recent.isEmpty()) {
+                ""
+            } else {
+                "\n直近の操作: " + recent.joinToString(" / ") {
+                    "${it.optString("at")} ${it.optString("command")}"
+                }
+            }
+            accessibilityStatus.text = getString(
+                if (enabled) {
+                    R.string.settings_accessibility_ok
+                } else {
+                    R.string.settings_accessibility_ng
+                },
+            ) + "\n対象外: " +
+                jp.nuits.echomuse.service.AppControlGuard.BLOCKED_DESCRIPTION + logText
         }
         if (::featureStatus.isInitialized) {
             val parts = listOfNotNull(

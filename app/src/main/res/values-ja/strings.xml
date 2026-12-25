@@ -226,6 +226,12 @@
     <string name="settings_speech_ok">短いコマンドなら使えるよ</string>
     <string name="settings_speech_ng">この端末では使えないよ</string>
     <string name="settings_speech_action">試す</string>
+    <string name="accessibility_service_label">Echo Muse アプリ操作</string>
+    <string name="accessibility_service_description">頼まれたときだけ、ごまが他のアプリを操作（タップ・スワイプ・入力）できるようにするよ。勝手に画面を見たり集めたりはしないし、パスワード欄と銀行・決済系アプリには触らない。送信みたいな取り返しのつかないボタンは、事前確認なしには押さないよ。</string>
+    <string name="settings_row_accessibility">アプリ操作（ユーザー補助）</string>
+    <string name="settings_accessibility_ok">有効だよ。頼まれたときだけ操作して、パスワード欄と銀行・決済系は拒否するよ。</string>
+    <string name="settings_accessibility_ng">まだ有効じゃないよ。ユーザー補助設定でEcho MuseをONにすると使えるようになるよ。</string>
+    <string name="settings_accessibility_action">ユーザー補助設定を開く</string>
     <string name="standby_apps">アプリ</string>
     <string name="standby_pressure">%1$d hPa</string>
 </resources>

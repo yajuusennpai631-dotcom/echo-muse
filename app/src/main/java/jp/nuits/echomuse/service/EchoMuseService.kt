@@ -456,7 +456,7 @@ A smart display / spare phone running Echo Muse with local Hey Muse wake-word de
 - Example request "Use a side chat called Living Room from next time" means select Living Room for future calls. If missing, follow the creation steps above. Report success only from the result. Never retry a failed creation automatically.
 - Changing the destination keeps the live call in its original chat. Tell the user to end the call and say "Hey Muse" or tap to start the next one. The selection persists. History is not copied.
 - Supports `echomuse.health` to inspect `sdk_version`, uptime, memory, and wake-word status.
-- Resident foreground service: Hey Muse listening continues screen-off and after a recents swipe if screen-off listening is on and battery optimization is off for the app (`battery_optimization_ignored`, `standby_wake_lock_held` in health). After reboot it restarts itself or posts a tap-to-reopen notification. Force-stop stops everything until reopened.
+- Resident service: Hey Muse continues screen-off/after recents swipe if screen-off listening is on and battery optimization is off (see health). After reboot it restarts or posts a tap-to-reopen notice. Force-stop stops all until reopened.
 - `display.card` pins a short note; `display.dashboard` sets title + up to 6 lines (schedule/homework); `display.notice`/`display.notice.clear` manage expiring notice cards (priority 0-2, ttl_minutes, id).
 - `timer.set`/`alarm.set` (HH:mm)/`timer.list`/`timer.cancel` manage standby timers; they persist and ring on device.
 - Supports `sound.play` to play an MP3 file stored on this VM (up to 512 KiB and 30 seconds).
@@ -464,6 +464,7 @@ A smart display / spare phone running Echo Muse with local Hey Muse wake-word de
 - Use `audio.set_volume` for media volume and `display.set_brightness` for system brightness. Both take an integer percent (0-100).
 - `media.play`/`media.pause`/`media.next`/`media.previous`/`media.now_playing` control the active player (cannot launch one).
 - Extra: `notifications.list` (whitelisted apps, auth codes filtered), `torch.set`, `gadget.vibrate`, `gadget.find`, `qr.scan` (back camera, text to chat), `app.launch`, `browser.open`, `dnd.set`, `tts.speak`, `clipboard.set`/`clipboard.get` (foreground only), `usb.list`, `nfc.status`, `speech.status`, `screen.capture` (consent dialog on device, then auto-sent; do not repeat).
+- App control (only when asked, e.g. Discord): if `accessibility_enabled` in health is false, ask user to enable Echo Muse in accessibility settings. `ui.elements` (passwords masked, banking refused), `ui.tap`, `ui.input` (never sends), `ui.swipe`/`ui.scroll`/`ui.global`. Before Send/buy/delete/pay/allow/install, confirm exact text with user, then `ui.tap` confirm=true; refused otherwise. Logged (`ui.log`).
 - On permission_required, explain the requested access and ask the user to allow it and return to Echo Muse. On permission_pending, wait for the user. Do not repeat the command or claim success. The device retries once on return and displays the result locally."""
 
     fun initialize(context: Context) {
@@ -3279,6 +3280,8 @@ A smart display / spare phone running Echo Muse with local Hey Muse wake-word de
             Command(name = name, description = description) { params -> invokeGuarded(name, params) }
         } + ExtraCommands.descriptions.map { (name, description) ->
             Command(name = name, description = description) { params -> invokeGuarded(name, params) }
+        } + AppControlCommands.descriptions.map { (name, description) ->
+            Command(name = name, description = description) { params -> invokeGuarded(name, params) }
         }
     }
 
@@ -3500,6 +3503,13 @@ A smart display / spare phone running Echo Muse with local Hey Muse wake-word de
         onBeforeStateUpdateForTest: (() -> Unit)? = null,
     ): JSONObject {
         return when (name) {
+            in AppControlCommands.descriptions -> {
+                if (ownerKey == null || store?.matchesPairing(ownerKey) != true) {
+                    throw CommandFailure("unpaired", "unpaired")
+                }
+                val ctx = appContext ?: throw CommandFailure("unavailable", "device unavailable")
+                AppControlCommands.execute(ctx, name, params)
+            }
             in ExtraCommands.descriptions -> {
                 val ctx = appContext ?: throw CommandFailure("unavailable", "device unavailable")
                 ExtraCommands.execute(ctx, name, params, tts(ctx), activityResumed) {
@@ -3591,6 +3601,15 @@ A smart display / spare phone running Echo Muse with local Hey Muse wake-word de
                     .put("usb_host_supported", s.usbHostSupported)
                     .put("dnd_access_granted", s.dndAccessGranted)
                     .put("latest_notification", s.latestNotificationText)
+                    .put(
+                        "accessibility_enabled",
+                        appContext?.let { GomaAccessibilityService.isEnabledInSettings(it) } ?: false,
+                    )
+                    .put("accessibility_blocked_apps", AppControlGuard.BLOCKED_DESCRIPTION)
+                    .put(
+                        "app_control_recent_log",
+                        JSONArray(appContext?.let { AppControlLog.recent(it, 5) } ?: emptyList<JSONObject>()),
+                    )
             }
             "display.card" -> {
                 val st = store

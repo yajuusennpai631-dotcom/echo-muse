@@ -61,6 +61,8 @@ class DeviceControlsTest {
         assertTrue(guide.contains("qr.scan"))
         assertTrue(guide.contains("screen.capture"))
         assertTrue(guide.contains("torch.set"))
+        assertTrue(guide.contains("ui.elements"))
+        assertTrue(guide.contains("confirm=true"))
 
         val names = dummyCommands().map { it.name }.toSet()
         assertEquals(
@@ -89,6 +91,8 @@ class DeviceControlsTest {
                 "app.launch", "browser.open", "dnd.set", "tts.speak",
                 "clipboard.set", "clipboard.get", "usb.list", "nfc.status",
                 "speech.status",
+                "ui.elements", "ui.tap", "ui.swipe", "ui.scroll",
+                "ui.input", "ui.global", "ui.log",
             ),
             names,
         )
