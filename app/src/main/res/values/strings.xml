@@ -155,7 +155,7 @@
 
     <string name="setup_step1_header">SDK Token</string>
     <string name="setup_step1_title">Register Token</string>
-    <string name="setup_step1_registered">Registered: %1$s\n(%2$s)</string>
+    <string name="setup_step1_registered">Registered (fingerprint: %1$s)</string>
     <string name="setup_step1_prompt">Register a 48-character token (mgst_…) created under Settings &gt; SDK tokens at gadgets.muse.ai.</string>
     <string name="setup_step1_next">Next: Pairing ▶</string>
     <string name="setup_step1_enter_on_screen">Enter token on screen</string>
@@ -235,4 +235,15 @@
     <string name="settings_accessibility_action">Open accessibility settings</string>
     <string name="standby_apps">Apps</string>
     <string name="standby_pressure">%1$d hPa</string>
+    <string name="settings_row_nfc_mode">NFC tag mode switching</string>
+    <string name="settings_row_nfc_register">Register last touched tag</string>
+    <string name="settings_nfc_register_study">Study</string>
+    <string name="settings_nfc_register_sleep">Sleep</string>
+    <string name="settings_nfc_register_normal">Normal</string>
+    <string name="settings_nfc_last_tag">Last tag: %1$s…</string>
+    <string name="settings_home_held">Echo Muse is the home app.</string>
+    <string name="settings_ble_no_permission">Bluetooth scan permission not granted</string>
+    <string name="settings_ble_bluetooth_off">Bluetooth is off</string>
+    <string name="settings_ble_scan_failed">Last BLE scan failed (presence unknown)</string>
+    <string name="settings_ble_ok">BLE scanning ready</string>
 </resources>

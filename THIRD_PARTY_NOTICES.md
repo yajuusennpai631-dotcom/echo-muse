@@ -158,3 +158,4 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 - **Gson** (`com.google.code.gson:gson`, transitive via `muse-gadget-android:core`) — Apache License 2.0
 - **OkHttp** (`com.squareup.okhttp3:okhttp`, transitive via `muse-gadget-android:core`) — Apache License 2.0
 - **Bouncy Castle Provider** (`org.bouncycastle:bcprov-jdk18on`, transitive via `muse-gadget-android:core`) — MIT License
+- **ZXing core** (`com.google.zxing:core`, QR/barcode decoding) — Apache License 2.0 (https://github.com/zxing/zxing)

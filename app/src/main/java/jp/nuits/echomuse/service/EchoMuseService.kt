@@ -177,7 +177,7 @@ data class EchoMuseUiState(
     val notifWhitelist: Set<String> = emptySet(),
     val notifCardEnabled: Boolean = true,
     val notifForwardEnabled: Boolean = false,
-    val powerReportEnabled: Boolean = true,
+    val powerReportEnabled: Boolean = false,
     val sensorReactionEnabled: Boolean = false,
     val ttsReadoutEnabled: Boolean = false,
     val motionWatchEnabled: Boolean = false,
@@ -189,6 +189,12 @@ data class EchoMuseUiState(
     val pressureHpa: Float = -1f,
     val nfcSupported: Boolean = false,
     val nfcEnabled: Boolean = false,
+    val nfcModeEnabled: Boolean = true,
+    val lastNfcTagId: String = "",
+    val bleScanPermissionGranted: Boolean = false,
+    val bleBluetoothEnabled: Boolean = false,
+    val bleLastScanFailed: Boolean = false,
+    val homeRoleHeld: Boolean = false,
     val usbHostSupported: Boolean = false,
     val dndAccessGranted: Boolean = false,
     val latestNotificationText: String = "",
@@ -398,6 +404,9 @@ object EchoMuseRuntime {
     )
 
     private const val FEATURE_PREFS = "echo_muse_features"
+    private const val STANDBY_WAKE_LOCK_TIMEOUT_MS = 120_000L
+    private const val CALL_WAKE_LOCK_TIMEOUT_MS = 310_000L
+    private const val CALL_WAKE_LOCK_RENEW_MS = 240_000L
     private const val VM_CACHE_MAX_AGE_MS = 25 * 60_000L
     private const val PREWARM_MAX_AGE_MS = 25 * 60_000L
     private const val POST_HANGUP_GUARD_MS = 1_000L
@@ -469,6 +478,26 @@ A smart display / spare phone running Echo Muse with local Hey Muse wake-word de
 
     fun initialize(context: Context) {
         val ctx = context.applicationContext
+        try {
+            initializeGuarded(ctx)
+        } catch (e: Exception) {
+            // Degraded operation: a broken store/prefs file must not take
+            // the whole resident service down with it.
+            Log.e(TAG, "initialize failed, continuing degraded", e)
+            _state.update {
+                it.copy(
+                    initialized = true,
+                    featureErrorText = "初期化の一部に失敗したよ: ${e.javaClass.simpleName}",
+                )
+            }
+            try {
+                ensureFeatureLoop()
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    private fun initializeGuarded(ctx: Context) {
         CrashLog.install(ctx)
         val crashSummary = CrashLog.summary(ctx)
         if (crashSummary.isNotEmpty() && _state.value.lastCrashText != crashSummary) {
@@ -525,6 +554,7 @@ A smart display / spare phone running Echo Muse with local Hey Muse wake-word de
 
     fun toggleVideoCallMode() {
         _state.update { it.copy(videoCallEnabled = !it.videoCallEnabled) }
+        persistFeatures()
     }
 
     internal fun attachStoreForTest(
@@ -581,11 +611,9 @@ A smart display / spare phone running Echo Muse with local Hey Muse wake-word de
             it.checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) ==
                 PackageManager.PERMISSION_GRANTED
         } ?: _state.value.hasMicPermission
-        val masked = if (!token.isNullOrBlank() && token.length >= 16) {
-            "${token.take(9)}••••${token.takeLast(4)}"
-        } else {
-            ""
-        }
+        // Never surface any part of the token itself; the fingerprint is
+        // enough to tell whether the registered token changed.
+        val masked = ""
         onDuringDiskLoadForTest?.invoke()
 
         _state.update { prev ->
@@ -668,17 +696,30 @@ A smart display / spare phone running Echo Muse with local Hey Muse wake-word de
     fun setWakeWordEnabled(enabled: Boolean) {
         if (enabled) wakePausedForEnd.set(null)
         _state.update { it.copy(wakeWordEnabled = enabled).clearEndWarning() }
+        persistFeatures()
         detectorResetRequested.set(true)
     }
 
     fun setWakeSensitivity(next: WakeSensitivity) {
         if (_state.value.wakeSensitivity == next) return
         _state.update { it.copy(wakeSensitivity = next) }
+        persistFeatures()
         restartAudioLoop()
     }
 
     fun toggleNightDim() {
         _state.update { it.copy(nightDimEnabled = !it.nightDimEnabled) }
+        persistFeatures()
+    }
+
+    fun setNightDimEnabled(enabled: Boolean) {
+        _state.update { it.copy(nightDimEnabled = enabled) }
+        persistFeatures()
+    }
+
+    fun setNfcModeEnabled(enabled: Boolean) {
+        _state.update { it.copy(nfcModeEnabled = enabled) }
+        persistFeatures()
     }
 
     @Volatile
@@ -749,6 +790,7 @@ A smart display / spare phone running Echo Muse with local Hey Muse wake-word de
     private var sensorReactions: SensorReactions? = null
     private var blePresence: BlePresence? = null
     private var lastMotionSentMs = 0L
+    private const val MOTION_RETRY_MS = 30_000L
     private var prevBatteryPercent = -1
     private var prevCharging = false
     private var prevWifi: Boolean? = null
@@ -767,6 +809,14 @@ A smart display / spare phone running Echo Muse with local Hey Muse wake-word de
                     it.notifWhitelist - packageName
                 }
             )
+        }
+        if (!enabled) {
+            // Removing an app also removes what it already left behind:
+            // inbox entries and its notice card.
+            NotificationInbox.removePackage(packageName)
+            _state.update { st ->
+                st.copy(notices = st.notices.filter { it.id != "notif-$packageName" })
+            }
         }
         persistFeatures()
     }
@@ -790,7 +840,11 @@ A smart display / spare phone running Echo Muse with local Hey Muse wake-word de
         _state.update { it.copy(sensorReactionEnabled = enabled) }
         persistFeatures()
         safeFeature("センサー反応", { it.copy(sensorReactionEnabled = false) }) {
-            if (!enabled) sensorReactions?.stop()
+            if (!enabled) {
+                sensorReactions?.stop()
+                // Clear the stale pressure readout when sensors go off.
+                _state.update { it.copy(pressureHpa = -1f) }
+            }
         }
     }
 
@@ -827,8 +881,24 @@ A smart display / spare phone running Echo Muse with local Hey Muse wake-word de
         _state.update { it.copy(blePresenceEnabled = enabled) }
         persistFeatures()
         safeFeature("BLE在室検知", { it.copy(blePresenceEnabled = false) }) {
-            if (!enabled) blePresence?.stop()
+            if (!enabled) {
+                blePresence?.stop()
+                resetBlePresenceState()
+            }
         }
+    }
+
+    /** Presence + BLE-caused dimming back to neutral (feature off). */
+    private fun resetBlePresenceState() {
+        val wasDimmedByBle = bleDimmedScreen
+        bleDimmedScreen = false
+        _state.update {
+            it.copy(
+                blePresent = false,
+                nightDimEnabled = if (wasDimmedByBle) false else it.nightDimEnabled,
+            )
+        }
+        if (wasDimmedByBle) persistFeatures()
     }
 
     fun setBleTarget(target: String) {
@@ -836,14 +906,24 @@ A smart display / spare phone running Echo Muse with local Hey Muse wake-word de
         persistFeatures()
     }
 
-    /** Sends a short message to the currently selected chat, if connected. */
-    internal fun sendChatToSelected(text: String) {
-        val owned = activeControlLink.get() ?: return
-        if (!owned.session.isReadyAndOpen) return
+    /** True when a chat send would actually be dispatched right now. */
+    internal fun canSendChatToSelected(): Boolean {
+        val owned = activeControlLink.get() ?: return false
+        return owned.session.isReadyAndOpen
+    }
+
+    /**
+     * Sends a short message to the currently selected chat, if connected.
+     * Returns whether the send was dispatched, so callers only consume
+     * cooldowns/rate limits on an actual send.
+     */
+    internal fun sendChatToSelected(text: String): Boolean {
+        val owned = activeControlLink.get() ?: return false
+        if (!owned.session.isReadyAndOpen) return false
         val chats = try {
             chatsFor(owned.ownerKey, owned.session)
         } catch (_: Exception) {
-            return
+            return false
         }
         scope.launch {
             try {
@@ -854,6 +934,7 @@ A smart display / spare phone running Echo Muse with local Hey Muse wake-word de
                 Log.w(TAG, "sendChat failed: ${e.message}")
             }
         }
+        return true
     }
 
     internal fun showNoticeCard(id: String, title: String, body: String, priority: Int = 1) {
@@ -866,7 +947,19 @@ A smart display / spare phone running Echo Muse with local Hey Muse wake-word de
             nowMs = System.currentTimeMillis(),
         )
         _state.update { it.copy(notices = NoticeMath.upsert(it.notices, notice, System.currentTimeMillis())) }
-        persistFeatures()
+        persistFeaturesDebounced()
+    }
+
+    private val persistScheduled = AtomicBoolean(false)
+
+    /** Coalesce notice-card persistence; settings/timers persist at once. */
+    private fun persistFeaturesDebounced() {
+        if (!persistScheduled.compareAndSet(false, true)) return
+        scope.launch {
+            delay(2_000L)
+            persistScheduled.set(false)
+            persistFeatures()
+        }
     }
 
     private fun onInboxNotification(entry: InboxNotification) {
@@ -881,7 +974,11 @@ A smart display / spare phone running Echo Muse with local Hey Muse wake-word de
                 body = entry.text,
             )
         }
-        if (st.notifForwardEnabled && notificationForwardAllowed(entry.packageName)) {
+        if (st.notifForwardEnabled && canSendChatToSelected() &&
+            notificationForwardAllowed(entry.packageName) &&
+            forwardRateLimiter.tryAcquire(System.currentTimeMillis())
+        ) {
+            // Cooldowns above are only consumed when a send can dispatch.
             sendChatToSelected(
                 "端末に通知が来たよ。${entry.appLabel}: ${entry.title} ${entry.text}".trim()
             )
@@ -892,6 +989,7 @@ A smart display / spare phone running Echo Muse with local Hey Muse wake-word de
     }
 
     private val lastNotifForwardMs = mutableMapOf<String, Long>()
+    private val forwardRateLimiter = ForwardRateLimiter(maxPerWindow = 6, windowMs = 60_000L)
 
     /** At most one forwarded notification per app per 30s, to avoid floods. */
     private fun notificationForwardAllowed(packageName: String): Boolean {
@@ -903,22 +1001,47 @@ A smart display / spare phone running Echo Muse with local Hey Muse wake-word de
         }
     }
 
+    private val wifiDebounce = WifiDebounce(requiredSamples = 3)
+    private var batteryLowNotified = false
+
     private fun onPowerWifiEvents(ctx: Context, st: EchoMuseUiState) {
-        val wifi = try {
+        // Wi-Fi state from *all* networks, debounced; on any exception
+        // skip Wi-Fi judgement entirely instead of reporting a loss.
+        val wifiSample: Boolean? = try {
             val cm = ctx.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
-            val caps = cm?.activeNetwork?.let { cm.getNetworkCapabilities(it) }
-            caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
+            if (cm == null) {
+                null
+            } else {
+                cm.allNetworks.any { network ->
+                    cm.getNetworkCapabilities(network)
+                        ?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
+                }
+            }
         } catch (_: Exception) {
-            false
+            null
         }
+        val wifiChangedTo = wifiSample?.let { wifiDebounce.sample(it) }
+        val wifi = wifiDebounce.stableState()
         val events = PowerWifiMath.detect(
             prevPercent = prevBatteryPercent,
             percent = st.batteryPercent,
             prevCharging = prevCharging,
             charging = st.batteryCharging,
-            prevWifi = prevWifi,
-            wifi = wifi,
-        )
+            prevWifi = null,
+            wifi = wifi ?: false,
+        ).toMutableList()
+        if (wifiChangedTo == false) events += PowerWifiMath.Event.WIFI_LOST
+        if (wifiChangedTo == true) events += PowerWifiMath.Event.WIFI_BACK
+        // State-based low-battery warning: also fires when the device was
+        // already low at startup / after a restart (no crossing edge).
+        if (st.batteryPercent in 0..PowerWifiMath.LOW_BATTERY_PERCENT && !st.batteryCharging) {
+            if (!batteryLowNotified && PowerWifiMath.Event.BATTERY_LOW !in events) {
+                events += PowerWifiMath.Event.BATTERY_LOW
+            }
+            batteryLowNotified = true
+        } else if (st.batteryPercent > PowerWifiMath.LOW_BATTERY_PERCENT + 5 || st.batteryCharging) {
+            batteryLowNotified = false
+        }
         prevBatteryPercent = st.batteryPercent
         prevCharging = st.batteryCharging
         prevWifi = wifi
@@ -926,7 +1049,6 @@ A smart display / spare phone running Echo Muse with local Hey Muse wake-word de
         val now = System.currentTimeMillis()
         for (event in events) {
             if (now - (powerEventCooldown[event] ?: 0L) < PowerWifiMath.COOLDOWN_MS) continue
-            powerEventCooldown[event] = now
             val (title, body) = when (event) {
                 PowerWifiMath.Event.CHARGE_COMPLETE -> "充電完了" to "電池が100%になったよ"
                 PowerWifiMath.Event.BATTERY_LOW ->
@@ -935,14 +1057,22 @@ A smart display / spare phone running Echo Muse with local Hey Muse wake-word de
                 PowerWifiMath.Event.WIFI_BACK -> "Wi-Fiが戻った" to "接続が復帰したよ"
             }
             showNoticeCard("power-${event.name}", title, body)
-            sendChatToSelected("端末の状態だよ。$title。$body")
+            // Only consume the cooldown when the report actually went out
+            // (or there is nowhere to send it and the card is the report).
+            val sent = sendChatToSelected("端末の状態だよ。$title。$body")
+            if (sent) powerEventCooldown[event] = now
         }
     }
 
+    private var lastMotionAttemptMs = 0L
+
     private fun onMotionDetected() {
         val now = System.currentTimeMillis()
+        // Full cooldown only after a successful send; failures retry on a
+        // short interval instead of going blind for five minutes.
         if (now - lastMotionSentMs < MotionMath.COOLDOWN_MS) return
-        lastMotionSentMs = now
+        if (now - lastMotionAttemptMs < MOTION_RETRY_MS) return
+        lastMotionAttemptMs = now
         val owned = activeControlLink.get() ?: return
         if (!owned.session.isReadyAndOpen) return
         showNoticeCard("motion", "動きを検知したよ", "写真を1枚送るね", priority = 2)
@@ -952,6 +1082,7 @@ A smart display / spare phone running Echo Muse with local Hey Muse wake-word de
                 motionWatcher?.stop()
                 delay(400)
                 cameraSnapshot(owned.session, owned.ownerKey, "動体検知で撮った写真だよ。", "front")
+                lastMotionSentMs = System.currentTimeMillis()
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -979,146 +1110,203 @@ A smart display / spare phone running Echo Muse with local Hey Muse wake-word de
         }
     }
 
-    /** NFC tag -> mode switch (study / sleep / normal). */
+    // Registered NFC tag id (hex) -> mode. Persisted in feature prefs.
+    private val nfcTagModes = mutableMapOf<String, String>()
+
+    /** Register the most recently touched unknown tag for [mode]. */
+    fun registerLastNfcTag(mode: String) {
+        val tagId = _state.value.lastNfcTagId
+        if (tagId.isEmpty() || mode !in listOf("study", "sleep", "normal")) return
+        nfcTagModes[tagId] = mode
+        persistFeatures()
+        showNoticeCard("nfc-mode", "タグを登録したよ", "次からこのタグで切り替えるね")
+    }
+
+    /**
+     * NFC tag -> mode switch (study / sleep / normal). Only tags with an
+     * explicit mode text or a registered id switch anything; unknown
+     * tags are ignored (with a notice so they can be registered), never
+     * hashed into a random mode. The dashboard is left untouched.
+     */
     fun onNfcTag(text: String?, tagIdHex: String) {
+        if (!_state.value.nfcModeEnabled) return
+        val normalizedText = text?.trim()?.lowercase().orEmpty()
         val mode = when {
-            text?.contains("study", ignoreCase = true) == true || text?.contains("勉強") == true -> "study"
-            text?.contains("sleep", ignoreCase = true) == true || text?.contains("おやすみ") == true -> "sleep"
-            text?.contains("normal", ignoreCase = true) == true -> "normal"
-            else -> listOf("study", "sleep", "normal")[
-                (tagIdHex.hashCode() and Int.MAX_VALUE) % 3
-            ]
+            normalizedText == "study" || normalizedText == "勉強" ||
+                normalizedText == "勉強モード" -> "study"
+            normalizedText == "sleep" || normalizedText == "おやすみ" ||
+                normalizedText == "おやすみモード" -> "sleep"
+            normalizedText == "normal" || normalizedText == "通常" ||
+                normalizedText == "通常モード" -> "normal"
+            else -> nfcTagModes[tagIdHex.lowercase()]
         }
+        if (mode == null) {
+            _state.update { it.copy(lastNfcTagId = tagIdHex.lowercase()) }
+            showNoticeCard(
+                "nfc-unknown",
+                "未登録のNFCタグだよ",
+                "設定画面からこのタグを登録できるよ",
+                priority = 0,
+            )
+            return
+        }
+        val ctx = appContext
         when (mode) {
             "study" -> {
-                _state.update {
-                    it.copy(
-                        dashboard = DashboardState.sanitize("勉強モード", listOf("集中していこう")),
-                        nightDimEnabled = false,
-                    )
-                }
-                appContext?.let {
-                    try {
-                        ExtraCommands.execute(
-                            it, "dnd.set", JSONObject().put("mode", "priority"),
-                            tts(it), activityResumed,
-                        ) {}
-                    } catch (_: Exception) {
-                    }
-                }
-                showNoticeCard("nfc-mode", "勉強モード", "お知らせを控えめにしたよ")
+                _state.update { it.copy(nightDimEnabled = false) }
+                val dndError = ctx?.let { ExtraCommands.trySetDnd(it, "priority") }
+                showNoticeCard(
+                    "nfc-mode", "勉強モード",
+                    dndError ?: "お知らせを控えめにしたよ",
+                )
             }
             "sleep" -> {
-                _state.update {
-                    it.copy(
-                        dashboard = DashboardState.sanitize("おやすみモード", listOf("ゆっくり休んでね")),
-                        nightDimEnabled = true,
-                    )
-                }
+                _state.update { it.copy(nightDimEnabled = true) }
                 showNoticeCard("nfc-mode", "おやすみモード", "画面を暗くしたよ", priority = 0)
             }
             else -> {
                 _state.update { it.copy(nightDimEnabled = false) }
-                appContext?.let {
-                    try {
-                        ExtraCommands.execute(
-                            it, "dnd.set", JSONObject().put("mode", "off"),
-                            tts(it), activityResumed,
-                        ) {}
-                    } catch (_: Exception) {
-                    }
-                }
-                showNoticeCard("nfc-mode", "通常モード", "いつもの待機画面に戻したよ")
+                val dndError = ctx?.let { ExtraCommands.trySetDnd(it, "off") }
+                showNoticeCard(
+                    "nfc-mode", "通常モード",
+                    dndError ?: "いつもの待機画面に戻したよ",
+                )
             }
         }
         persistFeatures()
     }
 
     /** Per-second upkeep for the extra watchers. */
+    private val featureBackoff = FeatureBackoff()
+
+    /** Runs one tick section; failures back off that section only. */
+    private fun tickSection(name: String, block: () -> Unit) {
+        val now = System.currentTimeMillis()
+        if (!featureBackoff.shouldRun(name, now)) return
+        try {
+            block()
+            featureBackoff.onSuccess(name)
+        } catch (e: Exception) {
+            val delay = featureBackoff.onFailure(name, now)
+            Log.w(TAG, "feature tick section $name failed, retry in ${delay}ms", e)
+        }
+    }
+
     private fun extraFeatureTickGuarded(ctx: Context, st: EchoMuseUiState) {
-        // Hardware status for settings/health.
-        val nfc = android.nfc.NfcAdapter.getDefaultAdapter(ctx)
-        val usbHost = ctx.packageManager.hasSystemFeature(
-            android.content.pm.PackageManager.FEATURE_USB_HOST
-        )
-        val dnd = ExtraCommands.dndAccessGranted(ctx)
-        if (st.nfcSupported != (nfc != null) || st.nfcEnabled != (nfc?.isEnabled == true) ||
-            st.usbHostSupported != usbHost || st.dndAccessGranted != dnd
-        ) {
-            _state.update {
-                it.copy(
-                    nfcSupported = nfc != null,
-                    nfcEnabled = nfc?.isEnabled == true,
-                    usbHostSupported = usbHost,
-                    dndAccessGranted = dnd,
-                )
+        tickSection("hardware-status") {
+            val nfc = android.nfc.NfcAdapter.getDefaultAdapter(ctx)
+            val usbHost = ctx.packageManager.hasSystemFeature(
+                android.content.pm.PackageManager.FEATURE_USB_HOST
+            )
+            val dnd = ExtraCommands.dndAccessGranted(ctx)
+            val blePerm = blePresence?.hasScanPermission()
+                ?: (android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.S ||
+                    ctx.checkSelfPermission(android.Manifest.permission.BLUETOOTH_SCAN) ==
+                    PackageManager.PERMISSION_GRANTED)
+            val bleEnabled = try {
+                ctx.getSystemService(android.bluetooth.BluetoothManager::class.java)
+                    ?.adapter?.isEnabled == true
+            } catch (_: Exception) {
+                false
+            }
+            val bleFailed = blePresence?.lastScanFailed == true
+            val homeHeld = try {
+                val roleManager = ctx.getSystemService(android.app.role.RoleManager::class.java)
+                roleManager?.isRoleHeld(android.app.role.RoleManager.ROLE_HOME) == true
+            } catch (_: Exception) {
+                false
+            }
+            if (st.nfcSupported != (nfc != null) || st.nfcEnabled != (nfc?.isEnabled == true) ||
+                st.usbHostSupported != usbHost || st.dndAccessGranted != dnd ||
+                st.bleScanPermissionGranted != blePerm ||
+                st.bleBluetoothEnabled != bleEnabled ||
+                st.bleLastScanFailed != bleFailed ||
+                st.homeRoleHeld != homeHeld
+            ) {
+                _state.update {
+                    it.copy(
+                        nfcSupported = nfc != null,
+                        nfcEnabled = nfc?.isEnabled == true,
+                        usbHostSupported = usbHost,
+                        dndAccessGranted = dnd,
+                        bleScanPermissionGranted = blePerm,
+                        bleBluetoothEnabled = bleEnabled,
+                        bleLastScanFailed = bleFailed,
+                        homeRoleHeld = homeHeld,
+                    )
+                }
             }
         }
-        onPowerWifiEvents(ctx, st)
-        // Sensors (proximity/accel reactions + pressure display). Only
-        // while enabled: the old "pressure not read yet" condition kept
-        // listeners registered forever on devices without a barometer.
-        if (st.sensorReactionEnabled) {
-            if (sensorReactions == null) {
-                sensorReactions = SensorReactions(
-                    ctx,
-                    onHandWave = {
-                        _state.update { it.copy(faceWaveTick = it.faceWaveTick + 1) }
-                        showNoticeCard("sensor-wave", "やあ、mk", "手かざしに気づいたよ", priority = 0)
-                        pulseScreenWake()
-                    },
-                    onShake = {
-                        _state.update { it.copy(faceWaveTick = it.faceWaveTick + 1) }
-                        showNoticeCard("sensor-shake", "持ち上げたね", "どうしたの、mk", priority = 0)
-                    },
-                    onPressure = { hpa ->
-                        _state.update {
-                            if (kotlin.math.abs(it.pressureHpa - hpa) < 0.5f) it
-                            else it.copy(pressureHpa = hpa)
-                        }
-                    },
-                )
+        tickSection("power-wifi") { onPowerWifiEvents(ctx, st) }
+        tickSection("sensors") {
+            if (st.sensorReactionEnabled) {
+                if (sensorReactions == null) {
+                    sensorReactions = SensorReactions(
+                        ctx,
+                        onHandWave = {
+                            _state.update { it.copy(faceWaveTick = it.faceWaveTick + 1) }
+                            showNoticeCard("sensor-wave", "やあ、mk", "手かざしに気づいたよ", priority = 0)
+                            pulseScreenWake()
+                        },
+                        onShake = {
+                            _state.update { it.copy(faceWaveTick = it.faceWaveTick + 1) }
+                            showNoticeCard("sensor-shake", "持ち上げたね", "どうしたの、mk", priority = 0)
+                        },
+                        onPressure = { hpa ->
+                            _state.update {
+                                if (kotlin.math.abs(it.pressureHpa - hpa) < 0.5f) it
+                                else it.copy(pressureHpa = hpa)
+                            }
+                        },
+                    )
+                }
+                sensorReactions?.start()
+            } else {
+                sensorReactions?.stop()
+                if (st.pressureHpa > 0f) {
+                    _state.update { it.copy(pressureHpa = -1f) }
+                }
             }
-            sensorReactions?.start()
-        } else {
-            sensorReactions?.stop()
         }
-        // Motion watch (standby only, never during a call or snapshot).
-        val shouldMotionWatch = CameraWatchArbiter.resolve(
-            st.faceReactionEnabled, st.motionWatchEnabled, lastCameraWatchEnabled,
-        ) == CameraWatchOwner.MOTION &&
-            st.effectiveStage == ScreenStage.STANDBY &&
-            st.isPaired &&
-            !cameraMutex.isLocked &&
-            ctx.checkSelfPermission(android.Manifest.permission.CAMERA) ==
-            PackageManager.PERMISSION_GRANTED
-        if (shouldMotionWatch) {
-            if (motionWatcher == null) {
-                motionWatcher = MotionWatcher(
-                    ctx,
-                    sensitivity = { _state.value.motionSensitivity },
-                    onMotion = { onMotionDetected() },
-                    onWatchingChanged = { watching ->
-                        _state.update { it.copy(motionWatching = watching) }
-                    },
-                )
+        tickSection("motion") {
+            val shouldMotionWatch = CameraWatchArbiter.resolve(
+                st.faceReactionEnabled, st.motionWatchEnabled, lastCameraWatchEnabled,
+            ) == CameraWatchOwner.MOTION &&
+                st.effectiveStage == ScreenStage.STANDBY &&
+                st.isPaired &&
+                !cameraMutex.isLocked &&
+                ctx.checkSelfPermission(android.Manifest.permission.CAMERA) ==
+                PackageManager.PERMISSION_GRANTED
+            if (shouldMotionWatch) {
+                if (motionWatcher == null) {
+                    motionWatcher = MotionWatcher(
+                        ctx,
+                        sensitivity = { _state.value.motionSensitivity },
+                        onMotion = { onMotionDetected() },
+                        onWatchingChanged = { watching ->
+                            _state.update { it.copy(motionWatching = watching) }
+                        },
+                    )
+                }
+                motionWatcher?.start()
+            } else {
+                motionWatcher?.stop()
             }
-            motionWatcher?.start()
-        } else {
-            motionWatcher?.stop()
         }
-        // BLE presence.
-        if (st.blePresenceEnabled && st.bleTarget.isNotBlank()) {
-            if (blePresence == null) {
-                blePresence = BlePresence(
-                    ctx,
-                    target = { _state.value.bleTarget },
-                    onPresenceChanged = { onBlePresenceChanged(it) },
-                )
+        tickSection("ble") {
+            if (st.blePresenceEnabled && st.bleTarget.isNotBlank()) {
+                if (blePresence == null) {
+                    blePresence = BlePresence(
+                        ctx,
+                        target = { _state.value.bleTarget },
+                        onPresenceChanged = { onBlePresenceChanged(it) },
+                    )
+                }
+                blePresence?.tick()
+            } else {
+                blePresence?.stop()
+                if (st.blePresent || bleDimmedScreen) resetBlePresenceState()
             }
-            blePresence?.tick()
-        } else {
-            blePresence?.stop()
         }
     }
 
@@ -1173,7 +1361,7 @@ A smart display / spare phone running Echo Muse with local Hey Muse wake-word de
                 notifWhitelist = prefs.getStringSet("notif_whitelist", emptySet()).orEmpty(),
                 notifCardEnabled = prefs.getBoolean("notif_card", true),
                 notifForwardEnabled = prefs.getBoolean("notif_forward", false),
-                powerReportEnabled = prefs.getBoolean("power_report", true),
+                powerReportEnabled = prefs.getBoolean("power_report", false),
                 sensorReactionEnabled = prefs.getBoolean("sensor_reaction", false),
                 ttsReadoutEnabled = prefs.getBoolean("tts_readout", false),
                 // Legacy prefs may have face+motion both on; motion wins so
@@ -1182,9 +1370,38 @@ A smart display / spare phone running Echo Muse with local Hey Muse wake-word de
                 motionSensitivity = prefs.getInt("motion_sensitivity", 2),
                 blePresenceEnabled = prefs.getBoolean("ble_presence", false),
                 bleTarget = prefs.getString("ble_target", "").orEmpty(),
+                wakeWordEnabled = prefs.getBoolean("wake_word", true),
+                wakeSensitivity = try {
+                    WakeSensitivity.valueOf(
+                        prefs.getString("wake_sensitivity", WakeSensitivity.DEFAULT.name)
+                            ?: WakeSensitivity.DEFAULT.name,
+                    )
+                } catch (_: Exception) {
+                    WakeSensitivity.DEFAULT
+                },
+                nightDimEnabled = prefs.getBoolean("night_dim", false),
+                videoCallEnabled = prefs.getBoolean("video_call", false),
+                nfcModeEnabled = prefs.getBoolean("nfc_mode", true),
             )
         }
+        try {
+            val raw = prefs.getString("nfc_tag_modes", null)
+            if (raw != null) {
+                val json = JSONObject(raw)
+                nfcTagModes.clear()
+                json.keys().forEach { key -> nfcTagModes[key] = json.optString(key) }
+            }
+        } catch (_: Exception) {
+        }
+        // Timers restored from disk get the restore treatment on the
+        // first tick (ring if recently due, notice-only if long overdue),
+        // and future ones are re-registered with AlarmManager.
+        timersRestoredPending = true
+        appContext?.let { TimerAlarmScheduler.scheduleAll(it, _state.value.timers) }
     }
+
+    @Volatile
+    private var timersRestoredPending = false
 
     private fun persistFeatures() {
         val prefs = featurePrefs() ?: return
@@ -1208,6 +1425,12 @@ A smart display / spare phone running Echo Muse with local Hey Muse wake-word de
                 .putInt("motion_sensitivity", st.motionSensitivity)
                 .putBoolean("ble_presence", st.blePresenceEnabled)
                 .putString("ble_target", st.bleTarget)
+                .putBoolean("wake_word", st.wakeWordEnabled)
+                .putString("wake_sensitivity", st.wakeSensitivity.name)
+                .putBoolean("night_dim", st.nightDimEnabled)
+                .putBoolean("video_call", st.videoCallEnabled)
+                .putBoolean("nfc_mode", st.nfcModeEnabled)
+                .putString("nfc_tag_modes", JSONObject(nfcTagModes as Map<*, *>).toString())
                 .apply()
         } catch (_: Exception) {
         }
@@ -1232,6 +1455,16 @@ A smart display / spare phone running Echo Muse with local Hey Muse wake-word de
     private fun featureTick() {
         val ctx = appContext ?: return
         val now = System.currentTimeMillis()
+        // Watchdog: revive background loops that died (exception, OEM
+        // kill of a coroutine) instead of staying silently disconnected.
+        tickSection("watchdog") {
+            if (linkLoopJob?.isActive != true) ensureLinkLoop()
+            if (tokenRotateJob?.isActive != true) ensureTokenRotationLoop()
+            if (avatarSyncLoopJob?.isActive != true) ensureAvatarSyncLoop()
+            if (_state.value.hasMicPermission && audioLoopJob?.isActive != true) {
+                ensureAudioLoop()
+            }
+        }
         // Battery for the standby dashboard.
         try {
             val battery = ctx.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
@@ -1258,19 +1491,45 @@ A smart display / spare phone running Echo Muse with local Hey Muse wake-word de
         }
         val due = st.timers.filter { it.isDue(now) }
         if (due.isNotEmpty()) {
+            val restored = timersRestoredPending
+            timersRestoredPending = false
+            // Restored long-overdue timers only notify; recently due or
+            // normally-due timers ring. See TimerMath.restoreAction.
+            val ringing = if (restored) {
+                due.filter { TimerMath.restoreAction(it, now) == TimerMath.RestoreAction.RING }
+            } else {
+                due
+            }
+            val notifyOnly = due - ringing.toSet()
             _state.update { current ->
                 current.copy(
                     timers = current.timers.filter { t -> due.none { it.id == t.id } },
-                    timerAlertText = due.joinToString(" / ") { it.label.ifEmpty { "Timer" } },
+                    timerAlertText = if (ringing.isEmpty()) {
+                        current.timerAlertText
+                    } else {
+                        ringing.joinToString(" / ") { it.label.ifEmpty { "Timer" } }
+                    },
                 )
             }
-            timerAlertUntilMs = now + 60_000L
-            persistFeatures()
-            scope.launch { ringTimerAlert() }
-            if (st.ttsReadoutEnabled) {
-                val label = due.joinToString("、") { it.label.ifEmpty { "タイマー" } }
-                tts(ctx).speak("$label の時間です")
+            due.forEach { TimerAlarmScheduler.cancel(ctx, it.id) }
+            if (notifyOnly.isNotEmpty()) {
+                showNoticeCard(
+                    "timer-overdue",
+                    "過ぎていたタイマーがあるよ",
+                    notifyOnly.joinToString(" / ") {
+                        it.label.ifEmpty { "タイマー" }
+                    },
+                )
             }
+            if (ringing.isNotEmpty()) {
+                timerAlertUntilMs = now + 60_000L
+                scope.launch { ringTimerAlert() }
+                if (st.ttsReadoutEnabled) {
+                    val label = ringing.joinToString("、") { it.label.ifEmpty { "タイマー" } }
+                    tts(ctx).speak("$label の時間です")
+                }
+            }
+            persistFeatures()
         } else if (st.timerAlertText.isNotEmpty() && now >= timerAlertUntilMs) {
             _state.update { it.copy(timerAlertText = "") }
         }
@@ -1331,22 +1590,30 @@ A smart display / spare phone running Echo Muse with local Hey Muse wake-word de
             isPaired = st.isPaired,
             wakeWordEnabled = st.wakeWordEnabled,
             inCall = isCallActive,
+            hasMicPermission = st.hasMicPermission,
+            wakeListeningActive = st.wakeListeningActive,
         )
         if (shouldHold) {
-            if (standbyWakeLock?.isHeld != true) {
-                val pm = ctx.getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return
-                standbyWakeLock = pm.newWakeLock(
+            // Timeout-bounded acquire, refreshed by this per-second tick:
+            // a wedged holder can never keep the CPU awake forever.
+            val pm = ctx.getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return
+            try {
+                val lock = standbyWakeLock ?: pm.newWakeLock(
                     PowerManager.PARTIAL_WAKE_LOCK,
                     "echomuse:standby-wake-word",
-                ).apply {
-                    setReferenceCounted(false)
-                    acquire()
-                }
+                ).apply { setReferenceCounted(false) }
+                    .also { standbyWakeLock = it }
+                lock.acquire(STANDBY_WAKE_LOCK_TIMEOUT_MS)
+            } catch (e: Exception) {
+                Log.w(TAG, "standby wake lock acquire failed", e)
+                standbyWakeLock = null
             }
         } else {
             releaseStandbyWakeLock()
         }
     }
+
+    internal fun releaseStandbyWakeLockForDestroy() = releaseStandbyWakeLock()
 
     private fun releaseStandbyWakeLock() {
         try {
@@ -1356,7 +1623,24 @@ A smart display / spare phone running Echo Muse with local Hey Muse wake-word de
         standbyWakeLock = null
     }
 
+    /** AlarmManager delivery: fire due timers now, even after process death. */
+    internal fun onTimerAlarmFired(timerId: String?) {
+        try {
+            featureTick()
+        } catch (e: Exception) {
+            Log.w(TAG, "timer alarm tick failed", e)
+        }
+    }
+
     private suspend fun ringTimerAlert() {
+        // Vibrate alongside the tone so the timer is noticed in a pocket
+        // or with the alarm stream turned down.
+        appContext?.let { ctx ->
+            try {
+                ExtraCommands.vibrate(ctx, "double")
+            } catch (_: Exception) {
+            }
+        }
         var tone: ToneGenerator? = null
         try {
             tone = ToneGenerator(AudioManager.STREAM_ALARM, 80)
@@ -1596,8 +1880,40 @@ A smart display / spare phone running Echo Muse with local Hey Muse wake-word de
         }
     }
 
+    /**
+     * Erase owner-scoped local content on unpair: dashboard, notices,
+     * pinned card, notification inbox, app-control log, BLE target and
+     * registered NFC tags. Timers/alarms are the user's own and stay.
+     */
+    private fun clearOwnerLocalData() {
+        NotificationInbox.clear()
+        blePresence?.stop()
+        resetBlePresenceState()
+        nfcTagModes.clear()
+        _state.update {
+            it.copy(
+                dashboard = DashboardState(),
+                notices = emptyList(),
+                pinnedNotice = "",
+                latestNotificationText = "",
+                bleTarget = "",
+                blePresent = false,
+                lastNfcTagId = "",
+            )
+        }
+        appContext?.let { ctx ->
+            try {
+                ctx.getSharedPreferences("app_control_log", Context.MODE_PRIVATE)
+                    .edit().clear().apply()
+            } catch (_: Exception) {
+            }
+        }
+        persistFeatures()
+    }
+
     fun unpairDevice() {
         hangupCall("unpair")
+        clearOwnerLocalData()
         stopBlePairing()
         closeSoundPlayer()
         activeControlLink.set(null)
@@ -1770,17 +2086,40 @@ A smart display / spare phone running Echo Muse with local Hey Muse wake-word de
 
         val launchedJob = scope.launch {
             val pm = appContext?.getSystemService(Context.POWER_SERVICE) as? PowerManager
-            val wl = pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "echomuse:voicecall")?.apply {
-                acquire(310_000L)
+            // Wake-lock acquisition must never wedge call state: failures
+            // are logged and the call proceeds without the lock.
+            fun acquireLock(level: Int, tag: String): PowerManager.WakeLock? = try {
+                pm?.newWakeLock(level, tag)?.apply {
+                    setReferenceCounted(false)
+                    acquire(CALL_WAKE_LOCK_TIMEOUT_MS)
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "call wake lock acquire failed ($tag)", e)
+                null
             }
+            val wl = acquireLock(PowerManager.PARTIAL_WAKE_LOCK, "echomuse:voicecall")
             @Suppress("DEPRECATION")
-            val screenWl = pm?.newWakeLock(
+            val screenWl = acquireLock(
                 PowerManager.SCREEN_BRIGHT_WAKE_LOCK or
                     PowerManager.ACQUIRE_CAUSES_WAKEUP or
                     PowerManager.ON_AFTER_RELEASE,
                 "echomuse:callscreen",
-            )?.apply {
-                acquire(310_000L)
+            )
+            // Renew before the timeout so a long call does not lose its
+            // locks at 310s and get suspended mid-conversation.
+            val wakeRenewJob = scope.launch {
+                while (isActive && isCallGenActive(callGen)) {
+                    delay(CALL_WAKE_LOCK_RENEW_MS)
+                    if (!isCallGenActive(callGen)) break
+                    try {
+                        wl?.acquire(CALL_WAKE_LOCK_TIMEOUT_MS)
+                    } catch (_: Exception) {
+                    }
+                    try {
+                        screenWl?.acquire(CALL_WAKE_LOCK_TIMEOUT_MS)
+                    } catch (_: Exception) {
+                    }
+                }
             }
             var track: AndroidPcm24kTrack? = null
             var voiceLinkStop: CompletableDeferred<Unit>? = null
@@ -2225,6 +2564,7 @@ A smart display / spare phone running Echo Muse with local Hey Muse wake-word de
                         triggerAvatarSync(delayMs = 1_500L)
                     }
                 }
+                wakeRenewJob.cancel()
                 try {
                     if (screenWl?.isHeld == true) screenWl.release()
                 } catch (_: Exception) {
@@ -2782,119 +3122,130 @@ A smart display / spare phone running Echo Muse with local Hey Muse wake-word de
             var backoffMs = 2000L
             val authGate = AuthRejectionGate()
             while (isActive) {
-                val st = store
-                val pairing = st?.loadPairing()
-                if (st == null || pairing == null) {
-                    activeLinkOwnerKey = ""
-                    _state.update { it.copy(linkConnected = false, linkStatusText = s(R.string.status_unpaired, "Unpaired")) }
-                    delay(3000L)
-                    continue
-                }
-                val ownerKey = pairing.pairingId
-                activeLinkOwnerKey = ownerKey
-                if (!isNetworkOnline()) {
-                    if (st.matchesPairing(ownerKey)) {
-                        _state.update {
-                            it.copy(
-                                linkConnected = false,
-                                linkStatusText = s(R.string.status_wifi_disconnected, "Wi-Fi disconnected"),
-                                errorSeverity = ErrorSeverity.NETWORK_WARNING,
-                                errorMessage = s(R.string.error_wifi_disconnected, "Wi-Fi is disconnected"),
-                            )
+                try {
+                    val st = store
+                    val pairing = st?.loadPairing()
+                    if (st == null || pairing == null) {
+                        activeLinkOwnerKey = ""
+                        _state.update { it.copy(linkConnected = false, linkStatusText = s(R.string.status_unpaired, "Unpaired")) }
+                        delay(3000L)
+                        continue
+                    }
+                    val ownerKey = pairing.pairingId
+                    activeLinkOwnerKey = ownerKey
+                    if (!isNetworkOnline()) {
+                        if (st.matchesPairing(ownerKey)) {
+                            _state.update {
+                                it.copy(
+                                    linkConnected = false,
+                                    linkStatusText = s(R.string.status_wifi_disconnected, "Wi-Fi disconnected"),
+                                    errorSeverity = ErrorSeverity.NETWORK_WARNING,
+                                    errorMessage = s(R.string.error_wifi_disconnected, "Wi-Fi is disconnected"),
+                                )
+                            }
                         }
+                        delay(4000L)
+                        continue
                     }
-                    delay(4000L)
-                    continue
-                }
 
-                val apiRoot = ServerHosts.apiRoot(pairing.apiUrlV2)
-                val (vms, status) = MuseApi.fetchVmsWithStatus(pairing.accessToken, apiRoot)
-                if (!isActive || !st.matchesPairing(ownerKey)) continue
-                if (authGate.onFetchStatus(ownerKey, status)) {
-                    val rotResult = rotateDeviceTokenWithStatus(pairing)
-                    val waitMs = authGate.delayAfterRefreshMs(ownerKey, rotResult.first, rotResult.second)
-                    if (isActive && waitMs > 0L && st.matchesPairing(ownerKey)) {
-                        _state.update {
-                            it.copy(
-                                linkConnected = false,
-                                linkStatusText = s(R.string.status_waiting_auth_refresh, "Waiting to refresh auth"),
-                                errorSeverity = ErrorSeverity.NETWORK_WARNING,
-                                errorMessage = if (rotResult.first) {
-                                    s(R.string.error_token_rejected_retry, "Token rejected by server. Retrying shortly.")
-                                } else {
-                                    s(R.string.error_token_refresh_temp, "Temporary token refresh failure. Retrying.")
-                                },
-                            )
+                    val apiRoot = ServerHosts.apiRoot(pairing.apiUrlV2)
+                    val (vms, status) = MuseApi.fetchVmsWithStatus(pairing.accessToken, apiRoot)
+                    if (!isActive || !st.matchesPairing(ownerKey)) continue
+                    if (authGate.onFetchStatus(ownerKey, status)) {
+                        val rotResult = rotateDeviceTokenWithStatus(pairing)
+                        val waitMs = authGate.delayAfterRefreshMs(ownerKey, rotResult.first, rotResult.second)
+                        if (isActive && waitMs > 0L && st.matchesPairing(ownerKey)) {
+                            _state.update {
+                                it.copy(
+                                    linkConnected = false,
+                                    linkStatusText = s(R.string.status_waiting_auth_refresh, "Waiting to refresh auth"),
+                                    errorSeverity = ErrorSeverity.NETWORK_WARNING,
+                                    errorMessage = if (rotResult.first) {
+                                        s(R.string.error_token_rejected_retry, "Token rejected by server. Retrying shortly.")
+                                    } else {
+                                        s(R.string.error_token_refresh_temp, "Temporary token refresh failure. Retrying.")
+                                    },
+                                )
+                            }
+                            delay(waitMs)
                         }
-                        delay(waitMs)
+                        continue
                     }
-                    continue
-                }
-                val chosen = MuseApi.selectVm(vms, pairing.preferredVmId)
-                val vmId = chosen?.let { MuseApi.vmSessionId(it) } ?: ""
-                if (chosen == null || vmId.isEmpty()) {
-                    if (st.matchesPairing(ownerKey)) {
-                        _state.update { it.copy(linkConnected = false, linkStatusText = s(R.string.status_waiting_vm, "Waiting for VM")) }
-                    }
-                    delay(backoffMs)
-                    backoffMs = (backoffMs * 2).coerceAtMost(60_000L)
-                    continue
-                }
-
-                _state.update { it.observeVm(ownerKey, vmId, chosen.suspended) }
-                val stopDef = CompletableDeferred<Unit>()
-                linkStopDeferred = stopDef
-                val noiseHost = ServerHosts.noiseHost(pairing.noiseHost)
-                val sessionStartMs = SystemClock.elapsedRealtime()
-                val sessionSeq = nextControlSessionSeq.incrementAndGet()
-                lateinit var session: LinkSession
-                session = LinkSession(
-                    noiseHost = noiseHost,
-                    vmId = vmId,
-                    vmAuthToken = chosen.vmAuthToken,
-                    device = buildDeviceDescription(pairing.nodeId),
-                    registerDevice = true,
-                    commandSlots = commandSlots,
-                    onCommandEvent = CallDiagnostics::record,
-                    ownerGuard = { st.matchesPairing(ownerKey) },
-                    onRegistered = { resolvedMuseName ->
-                        CallDiagnostics.record("control", "registered")
-                        handleControlRegistered(
-                            ownerKey = ownerKey,
-                            pairingUsername = pairing.username,
-                            vmId = vmId,
-                            vmAuthToken = chosen.vmAuthToken,
-                            noiseHost = noiseHost,
-                            apiRoot = apiRoot,
-                            session = session,
-                            resolvedMuseName = resolvedMuseName,
-                            sessionSeq = sessionSeq,
-                        )
-                    },
-                    commands = { buildDeviceCommands(this, ownerKey, runtimeSoundPlayer) },
-                    crashReports = st.crashReports,
-                )
-
-                val outcome = runControlSession(ownerKey, session, stopDef)
-                if (!isActive) break
-                if (!st.matchesPairing(ownerKey)) continue
-
-                when (outcome) {
-                    LinkOutcome.UNPAIRED -> {
-                        if (st.unpairIfOwner(ownerKey)) {
-                            handleAuthUnpaired("remote_unpair", s(R.string.error_remote_unpaired, "Unpaired from Muse"))
+                    val chosen = MuseApi.selectVm(vms, pairing.preferredVmId)
+                    val vmId = chosen?.let { MuseApi.vmSessionId(it) } ?: ""
+                    if (chosen == null || vmId.isEmpty()) {
+                        if (st.matchesPairing(ownerKey)) {
+                            _state.update { it.copy(linkConnected = false, linkStatusText = s(R.string.status_waiting_vm, "Waiting for VM")) }
                         }
-                    }
-                    LinkOutcome.UNREACHABLE -> {
-                        st.wake(pairing, vmId)
-                        delay(5000L)
-                    }
-                    LinkOutcome.STOPPED -> delay(500L)
-                    else -> {
-                        val livedMs = SystemClock.elapsedRealtime() - sessionStartMs
-                        backoffMs = if (livedMs >= 30_000L) 1500L else (backoffMs * 2).coerceAtMost(60_000L)
                         delay(backoffMs)
+                        backoffMs = (backoffMs * 2).coerceAtMost(60_000L)
+                        continue
                     }
+
+                    _state.update { it.observeVm(ownerKey, vmId, chosen.suspended) }
+                    val stopDef = CompletableDeferred<Unit>()
+                    linkStopDeferred = stopDef
+                    val noiseHost = ServerHosts.noiseHost(pairing.noiseHost)
+                    val sessionStartMs = SystemClock.elapsedRealtime()
+                    val sessionSeq = nextControlSessionSeq.incrementAndGet()
+                    lateinit var session: LinkSession
+                    session = LinkSession(
+                        noiseHost = noiseHost,
+                        vmId = vmId,
+                        vmAuthToken = chosen.vmAuthToken,
+                        device = buildDeviceDescription(pairing.nodeId),
+                        registerDevice = true,
+                        commandSlots = commandSlots,
+                        onCommandEvent = CallDiagnostics::record,
+                        ownerGuard = { st.matchesPairing(ownerKey) },
+                        onRegistered = { resolvedMuseName ->
+                            CallDiagnostics.record("control", "registered")
+                            handleControlRegistered(
+                                ownerKey = ownerKey,
+                                pairingUsername = pairing.username,
+                                vmId = vmId,
+                                vmAuthToken = chosen.vmAuthToken,
+                                noiseHost = noiseHost,
+                                apiRoot = apiRoot,
+                                session = session,
+                                resolvedMuseName = resolvedMuseName,
+                                sessionSeq = sessionSeq,
+                            )
+                        },
+                        commands = { buildDeviceCommands(this, ownerKey, runtimeSoundPlayer) },
+                        crashReports = st.crashReports,
+                    )
+
+                    val outcome = runControlSession(ownerKey, session, stopDef)
+                    if (!isActive) break
+                    if (!st.matchesPairing(ownerKey)) continue
+
+                    when (outcome) {
+                        LinkOutcome.UNPAIRED -> {
+                            if (st.unpairIfOwner(ownerKey)) {
+                                handleAuthUnpaired("remote_unpair", s(R.string.error_remote_unpaired, "Unpaired from Muse"))
+                            }
+                        }
+                        LinkOutcome.UNREACHABLE -> {
+                            st.wake(pairing, vmId)
+                            delay(5000L)
+                        }
+                        LinkOutcome.STOPPED -> delay(500L)
+                        else -> {
+                            val livedMs = SystemClock.elapsedRealtime() - sessionStartMs
+                            backoffMs = if (livedMs >= 30_000L) 1500L else (backoffMs * 2).coerceAtMost(60_000L)
+                            delay(backoffMs)
+                        }
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    // One bad iteration (disk, network, SDK) must not kill
+                    // the link loop; back off and retry. The feature-tick
+                    // watchdog also revives the loop if it ever dies.
+                    Log.w(TAG, "link loop iteration failed", e)
+                    backoffMs = LoopBackoff.nextDelayMs(backoffMs)
+                    delay(backoffMs)
                 }
             }
         }
@@ -2903,12 +3254,21 @@ A smart display / spare phone running Echo Muse with local Hey Muse wake-word de
     private fun ensureTokenRotationLoop() {
         if (tokenRotateJob?.isActive == true) return
         tokenRotateJob = scope.launch {
+            var backoffMs = 60_000L
             while (isActive) {
-                delay(60_000L)
-                val pairing = store?.loadPairing() ?: continue
-                val ageSec = (System.currentTimeMillis() / 1000L) - pairing.accessTokenSavedAt
-                if (ageSec >= 3 * 3600L && isNetworkOnline()) {
-                    rotateDeviceTokenWithStatus(pairing)
+                try {
+                    delay(backoffMs)
+                    val pairing = store?.loadPairing() ?: continue
+                    val ageSec = (System.currentTimeMillis() / 1000L) - pairing.accessTokenSavedAt
+                    if (ageSec >= 3 * 3600L && isNetworkOnline()) {
+                        rotateDeviceTokenWithStatus(pairing)
+                    }
+                    backoffMs = 60_000L
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Log.w(TAG, "token rotation failed", e)
+                    backoffMs = LoopBackoff.nextDelayMs(backoffMs, baseMs = 60_000L, maxMs = 15 * 60_000L)
                 }
             }
         }
@@ -2948,6 +3308,7 @@ A smart display / spare phone running Echo Muse with local Hey Muse wake-word de
         val st = store
         val stillPaired = st?.loadPairing() != null
         if (!stillPaired) {
+            clearOwnerLocalData()
             stopBlePairing()
             closeSoundPlayer()
             linkStopDeferred?.complete(Unit)
@@ -3316,6 +3677,29 @@ A smart display / spare phone running Echo Muse with local Hey Muse wake-word de
 
     private val cameraMutex = Mutex()
 
+    /** Short retry when the camera is momentarily busy (watcher stopping). */
+    private suspend fun lockCameraMutex(): Boolean {
+        repeat(6) {
+            if (cameraMutex.tryLock()) return true
+            delay(300L)
+        }
+        return cameraMutex.tryLock()
+    }
+
+    /** One retry on camera_busy from the HAL (watcher release lag). */
+    private suspend fun captureWithBusyRetry(
+        ctx: Context,
+        front: Boolean,
+    ): CameraPhoto {
+        return try {
+            CameraSnapshotCapture(ctx).capture(front)
+        } catch (e: CommandFailure) {
+            if (e.code != "camera_busy") throw e
+            delay(700L)
+            CameraSnapshotCapture(ctx).capture(front)
+        }
+    }
+
     /** Retry entry point used after the user grants camera permission on the device. */
     internal suspend fun executeCameraSnapshotCommand(
         ownerKey: String,
@@ -3342,14 +3726,14 @@ A smart display / spare phone running Echo Muse with local Hey Muse wake-word de
         }
         val chats = chatsFor(ownerKey, session)
         val ctx = appContext ?: throw CommandFailure("unavailable", "device unavailable")
-        if (!cameraMutex.tryLock()) {
+        if (!lockCameraMutex()) {
             throw CommandFailure("camera_busy", "A photo is already being taken")
         }
         try {
             faceWatcher?.stop()
             motionWatcher?.stop()
             setCameraStatus(s(R.string.camera_taking, "Taking a photo…"))
-            val photo = CameraSnapshotCapture(ctx).capture(front)
+            val photo = captureWithBusyRetry(ctx, front)
             if (store?.matchesPairing(ownerKey) != true) {
                 throw CommandFailure("unpaired", "unpaired")
             }
@@ -3388,18 +3772,27 @@ A smart display / spare phone running Echo Muse with local Hey Muse wake-word de
     }
 
 
+    /** Retry entry point used after the user grants camera permission. */
+    internal suspend fun executeQrScanCommand(ownerKey: String): JSONObject {
+        val session = activeControlLink.get()
+            ?.takeIf { it.ownerKey == ownerKey && it.session.isReadyAndOpen }
+            ?.session
+            ?: throw CommandFailure("disconnected", s(R.string.chat_error_disconnected, "Connect to Muse and try again."))
+        return qrScan(session, ownerKey)
+    }
+
     /** QR/barcode scan with the back camera; result text goes to the chat. */
     internal suspend fun qrScan(session: LinkSession, ownerKey: String): JSONObject {
         val chats = chatsFor(ownerKey, session)
         val ctx = appContext ?: throw CommandFailure("unavailable", "device unavailable")
-        if (!cameraMutex.tryLock()) {
+        if (!lockCameraMutex()) {
             throw CommandFailure("camera_busy", "The camera is already in use")
         }
         try {
             faceWatcher?.stop()
             motionWatcher?.stop()
             setCameraStatus(s(R.string.camera_taking, "Taking a photo…"))
-            val photo = CameraSnapshotCapture(ctx).capture(front = false)
+            val photo = captureWithBusyRetry(ctx, front = false)
             val decoded = QrDecoder.decodeJpeg(photo.jpeg)
             setCameraStatus("", null)
             if (decoded == null) {
@@ -3410,14 +3803,21 @@ A smart display / spare phone running Echo Muse with local Hey Muse wake-word de
             if (store?.matchesPairing(ownerKey) != true) {
                 throw CommandFailure("unpaired", "unpaired")
             }
+            // Wi-Fi / otpauth / contact payloads carry secrets: mask them
+            // everywhere and never persist them on a notice card.
+            val sensitive = QrSensitivity.isSensitive(decoded)
+            val shown = if (sensitive) QrSensitivity.masked(decoded) else decoded
             try {
-                session.sendChat("QR/バーコードを読み取ったよ: $decoded", sessionId = chats.threadId)
+                session.sendChat("QR/バーコードを読み取ったよ: $shown", sessionId = chats.threadId)
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {
             }
-            showNoticeCard("qr-scan", "QRを読み取ったよ", decoded.take(120))
-            return JSONObject().put("found", true).put("text", decoded)
+            if (!sensitive) {
+                showNoticeCard("qr-scan", "QRを読み取ったよ", decoded.take(120))
+            }
+            return JSONObject().put("found", true).put("text", shown)
+                .put("sensitive_masked", sensitive)
         } catch (e: Exception) {
             setCameraStatus("")
             throw e
@@ -3472,6 +3872,7 @@ A smart display / spare phone running Echo Muse with local Hey Muse wake-word de
         val intent = Intent(ctx, MainActivity::class.java)
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
             .putExtra(ScreenCapture.EXTRA_REQUEST, true)
+            .putExtra(ScreenCapture.EXTRA_NONCE, ScreenCapture.mintNonce())
         try {
             ctx.startActivity(intent)
         } catch (e: Exception) {
@@ -3680,9 +4081,18 @@ A smart display / spare phone running Echo Muse with local Hey Muse wake-word de
                     ttlMinutes = params.optLong("ttl_minutes", NoticeState.DEFAULT_TTL_MINUTES),
                     nowMs = now,
                 )
-                _state.update { it.copy(notices = NoticeMath.upsert(it.notices, notice, now)) }
+                val result = NoticeMath.upsertWithResult(_state.value.notices, notice, now)
+                _state.update { it.copy(notices = result.notices) }
                 persistFeatures()
-                notice.toJson().put("active_notices", _state.value.notices.size)
+                notice.toJson()
+                    .put("active_notices", _state.value.notices.size)
+                    .put("kept", result.kept)
+                    .put("dropped_count", result.droppedCount)
+                    .put(
+                        "note",
+                        if (result.kept) "" else
+                            "Notice cap reached; this lower-priority notice was not kept",
+                    )
             }
             "display.notice.clear" -> {
                 val id = params.optString("id", "").trim()
@@ -3698,25 +4108,44 @@ A smart display / spare phone running Echo Muse with local Hey Muse wake-word de
             "timer.set" -> {
                 val minutes = params.optLong("minutes", 0L)
                 val seconds = params.optLong("seconds", 0L)
-                val totalSeconds = minutes * 60 + seconds
-                if (totalSeconds <= 0L || totalSeconds > 7L * 24 * 3600) {
-                    throw CommandFailure("invalid_params", "give minutes and/or seconds between 1 second and 7 days")
-                }
+                val totalSeconds = TimerMath.totalTimerSeconds(minutes, seconds)
+                    ?: throw CommandFailure("invalid_params", "give minutes and/or seconds between 1 second and 7 days")
                 val entry = TimerEntry(
-                    id = params.optString("id", "").trim().take(64).ifEmpty { "timer-$now" },
+                    id = params.optString("id", "").trim().take(64).ifEmpty {
+                        TimerMath.uniqueId(
+                            "timer", now,
+                            _state.value.timers.map { it.id }.toSet(),
+                        )
+                    },
                     label = sanitizeDisplayText(params.optString("label", "")).trim().take(60),
                     kind = TimerKind.TIMER,
                     triggerAtMs = now + totalSeconds * 1000L,
                 )
-                _state.update { it.copy(timers = TimerMath.upsert(it.timers, entry)) }
+                val result = TimerMath.upsertWithResult(_state.value.timers, entry)
+                _state.update { it.copy(timers = result.timers) }
                 persistFeatures()
+                if (result.kept) {
+                    appContext?.let { TimerAlarmScheduler.schedule(it, entry) }
+                }
                 timerJson(entry)
+                    .put("kept", result.kept)
+                    .put("dropped_count", result.droppedCount)
+                    .put(
+                        "note",
+                        if (result.kept) "" else
+                            "Timer cap reached; this timer was not kept",
+                    )
             }
             "alarm.set" -> {
                 val parsed = TimerMath.parseAlarmTime(params.optString("time", ""))
                     ?: throw CommandFailure("invalid_params", "time must be HH:mm (24-hour)")
                 val entry = TimerEntry(
-                    id = params.optString("id", "").trim().take(64).ifEmpty { "alarm-$now" },
+                    id = params.optString("id", "").trim().take(64).ifEmpty {
+                        TimerMath.uniqueId(
+                            "alarm", now,
+                            _state.value.timers.map { it.id }.toSet(),
+                        )
+                    },
                     label = sanitizeDisplayText(params.optString("label", "")).trim().take(60),
                     kind = TimerKind.ALARM,
                     triggerAtMs = TimerMath.nextAlarmMs(
@@ -3726,9 +4155,20 @@ A smart display / spare phone running Echo Muse with local Hey Muse wake-word de
                         ZoneId.systemDefault(),
                     ),
                 )
-                _state.update { it.copy(timers = TimerMath.upsert(it.timers, entry)) }
+                val result = TimerMath.upsertWithResult(_state.value.timers, entry)
+                _state.update { it.copy(timers = result.timers) }
                 persistFeatures()
+                if (result.kept) {
+                    appContext?.let { TimerAlarmScheduler.schedule(it, entry) }
+                }
                 timerJson(entry)
+                    .put("kept", result.kept)
+                    .put("dropped_count", result.droppedCount)
+                    .put(
+                        "note",
+                        if (result.kept) "" else
+                            "Timer cap reached; this alarm was not kept",
+                    )
             }
             "timer.list" -> JSONObject()
                 .put("timers", JSONArray(_state.value.timers.map { timerJson(it) }))
@@ -3736,7 +4176,8 @@ A smart display / spare phone running Echo Muse with local Hey Muse wake-word de
             "timer.cancel" -> {
                 val id = params.optString("id", "").trim()
                 val label = params.optString("label", "").trim()
-                val before = _state.value.timers.size
+                val beforeTimers = _state.value.timers
+                val before = beforeTimers.size
                 _state.update {
                     it.copy(
                         timers = when {
@@ -3745,6 +4186,11 @@ A smart display / spare phone running Echo Muse with local Hey Muse wake-word de
                             else -> emptyList()
                         },
                     )
+                }
+                val remainingIds = _state.value.timers.map { it.id }.toSet()
+                appContext?.let { ctx ->
+                    beforeTimers.filter { it.id !in remainingIds }
+                        .forEach { TimerAlarmScheduler.cancel(ctx, it.id) }
                 }
                 persistFeatures()
                 JSONObject()
@@ -3973,19 +4419,32 @@ class EchoMuseService : Service() {
 
     override fun onCreate() {
         super.onCreate()
-        isRunning = true
-        instance = this
         createNotificationChannel()
         // Explicit microphone type only: the two-argument overload would
         // claim every manifest type, including mediaProjection, which
         // Android 14 rejects before capture consent and crashes startup.
-        startForeground(
-            NOTIFICATION_ID,
-            buildNotification(),
-            BackgroundMath.RESIDENT_FOREGROUND_SERVICE_TYPE,
-        )
-        ServiceRestarter.cancelResumeNotification(this)
+        // Even the microphone type can be refused (permission revoked,
+        // background-start limits): never crash, post a resume notice
+        // and stop cleanly so tapping it retries from the foreground.
+        try {
+            startForeground(
+                NOTIFICATION_ID,
+                buildNotification(),
+                BackgroundMath.RESIDENT_FOREGROUND_SERVICE_TYPE,
+            )
+        } catch (e: Exception) {
+            Log.w("EchoMuse", "startForeground refused: ${e.message}")
+            isRunning = false
+            if (instance === this) instance = null
+            ServiceRestarter.postResumeNotification(this)
+            stopSelf()
+            return
+        }
+        isRunning = true
+        instance = this
         EchoMuseRuntime.initialize(this)
+        // Only clear the resume notice once initialization succeeded.
+        ServiceRestarter.cancelResumeNotification(this)
         // Keep the resident notification text in sync with standby/call state.
         serviceScope.launch {
             EchoMuseRuntime.state.collect { st ->
@@ -4003,8 +4462,12 @@ class EchoMuseService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        EchoMuseRuntime.initialize(this)
-        EchoMuseRuntime.refreshPermissions()
+        try {
+            EchoMuseRuntime.initialize(this)
+            EchoMuseRuntime.refreshPermissions()
+        } catch (e: Exception) {
+            Log.w("EchoMuse", "service start init failed", e)
+        }
         return START_STICKY
     }
 
@@ -4012,6 +4475,7 @@ class EchoMuseService : Service() {
         isRunning = false
         if (instance === this) instance = null
         serviceScope.cancel()
+        EchoMuseRuntime.releaseStandbyWakeLockForDestroy()
         EchoMuseRuntime.closeSoundPlayer()
         super.onDestroy()
     }
@@ -4149,6 +4613,8 @@ class BootReceiver : BroadcastReceiver() {
         when (intent?.action) {
             Intent.ACTION_BOOT_COMPLETED,
             Intent.ACTION_MY_PACKAGE_REPLACED -> {
+                // Timers/alarms survive reboot/update via AlarmManager.
+                TimerAlarmScheduler.rescheduleFromPrefs(context)
                 // Android 12+ restricts background foreground-service starts
                 // (microphone type from BOOT_COMPLETED is blocked on
                 // Android 15). Try directly; if refused, a tap-to-resume

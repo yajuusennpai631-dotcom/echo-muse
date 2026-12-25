@@ -38,8 +38,9 @@ class AppControlTest {
         assertTrue(AppControlGuard.isBlockedPackage("jp.co.rakuten.bank"))
         assertFalse(AppControlGuard.isBlockedPackage("com.discord"))
         assertFalse(AppControlGuard.isBlockedPackage("jp.naver.line.android"))
-        assertFalse(AppControlGuard.isBlockedPackage(null))
-        assertFalse(AppControlGuard.isBlockedPackage(""))
+        // Fail closed: unknown foreground package is refused.
+        assertTrue(AppControlGuard.isBlockedPackage(null))
+        assertTrue(AppControlGuard.isBlockedPackage(""))
     }
 
     private fun element(

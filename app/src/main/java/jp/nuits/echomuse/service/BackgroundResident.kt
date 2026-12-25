@@ -32,13 +32,21 @@ import jp.nuits.echomuse.ui.MainActivity
  *   No code can change that.
  */
 internal object BackgroundMath {
-    /** Hold a partial wake lock only while standby wake-word listening needs the CPU. */
+    /**
+     * Hold a partial wake lock only while standby wake-word listening
+     * actually needs the CPU: paired, enabled, microphone permission
+     * granted and the detector really listening. Holding it while the
+     * mic is unavailable just drains the battery for nothing.
+     */
     fun shouldHoldWakeLock(
         keepAwakeEnabled: Boolean,
         isPaired: Boolean,
         wakeWordEnabled: Boolean,
         inCall: Boolean,
-    ): Boolean = keepAwakeEnabled && isPaired && wakeWordEnabled && !inCall
+        hasMicPermission: Boolean = true,
+        wakeListeningActive: Boolean = true,
+    ): Boolean = keepAwakeEnabled && isPaired && wakeWordEnabled && !inCall &&
+        hasMicPermission && wakeListeningActive
 
     enum class ResidentStatus { LISTENING, STANDBY, IN_CALL }
 
@@ -188,5 +196,89 @@ class RestartReceiver : BroadcastReceiver() {
         if (intent?.action == ServiceRestarter.ACTION_RESTART_SERVICE) {
             ServiceRestarter.tryStartOrNotify(context, "task_removed_alarm")
         }
+    }
+}
+
+/**
+ * Timer/alarm delivery through AlarmManager so timers ring even when the
+ * process was killed or the device rebooted. setAlarmClock is used: it
+ * is exact, wakes the device, and needs no SCHEDULE_EXACT_ALARM grant
+ * (it is the user-visible alarm clock API). The in-process feature tick
+ * remains as the display/alert path; the alarm just guarantees the
+ * process is alive to run it.
+ */
+internal object TimerAlarmScheduler {
+    const val ACTION_TIMER_FIRED = "jp.nuits.echomuse.ACTION_TIMER_FIRED"
+    const val EXTRA_TIMER_ID = "timer_id"
+
+    private fun pendingIntent(context: Context, timerId: String): PendingIntent =
+        PendingIntent.getBroadcast(
+            context,
+            timerId.hashCode(),
+            Intent(context, TimerAlarmReceiver::class.java)
+                .setAction(ACTION_TIMER_FIRED)
+                .putExtra(EXTRA_TIMER_ID, timerId),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+
+    fun schedule(context: Context, entry: TimerEntry) {
+        val alarm = context.getSystemService(Context.ALARM_SERVICE) as? AlarmManager
+            ?: return
+        val showIntent = PendingIntent.getActivity(
+            context,
+            0,
+            Intent(context, MainActivity::class.java)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+        try {
+            alarm.setAlarmClock(
+                AlarmManager.AlarmClockInfo(entry.triggerAtMs, showIntent),
+                pendingIntent(context, entry.id),
+            )
+        } catch (e: Exception) {
+            Log.w("EchoMuse", "timer alarm schedule failed: ${e.message}")
+        }
+    }
+
+    fun cancel(context: Context, timerId: String) {
+        val alarm = context.getSystemService(Context.ALARM_SERVICE) as? AlarmManager
+            ?: return
+        try {
+            alarm.cancel(pendingIntent(context, timerId))
+        } catch (_: Exception) {
+        }
+    }
+
+    fun scheduleAll(context: Context, timers: List<TimerEntry>) {
+        val now = System.currentTimeMillis()
+        timers.filter { it.triggerAtMs > now }.forEach { schedule(context, it) }
+    }
+
+    /**
+     * Re-register future timers straight from persisted prefs (boot /
+     * package-replaced, before the runtime has loaded state).
+     */
+    fun rescheduleFromPrefs(context: Context) {
+        try {
+            val prefs = context.getSharedPreferences("echo_muse_features", Context.MODE_PRIVATE)
+            val raw = prefs.getString("timers", null) ?: return
+            val timers = org.json.JSONArray(raw).toTimerList()
+            scheduleAll(context, timers)
+        } catch (e: Exception) {
+            Log.w("EchoMuse", "timer reschedule failed: ${e.message}")
+        }
+    }
+}
+
+/** AlarmManager delivery for timers/alarms; wakes the runtime to ring. */
+class TimerAlarmReceiver : BroadcastReceiver() {
+    override fun onReceive(context: Context, intent: Intent?) {
+        if (intent?.action != TimerAlarmScheduler.ACTION_TIMER_FIRED) return
+        // Initialize (loads persisted timers) and let the runtime fire
+        // whatever is due; also try to bring the resident service back.
+        EchoMuseRuntime.initialize(context)
+        EchoMuseRuntime.onTimerAlarmFired(intent.getStringExtra(TimerAlarmScheduler.EXTRA_TIMER_ID))
+        ServiceRestarter.tryStartOrNotify(context, "timer_alarm")
     }
 }

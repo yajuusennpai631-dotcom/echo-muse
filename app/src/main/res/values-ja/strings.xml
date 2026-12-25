@@ -154,7 +154,7 @@
 
     <string name="setup_step1_header">SDKトークン</string>
     <string name="setup_step1_title">トークンの登録</string>
-    <string name="setup_step1_registered">登録済み: %1$s\n(%2$s)</string>
+    <string name="setup_step1_registered">登録済み（指紋: %1$s）</string>
     <string name="setup_step1_prompt">gadgets.muse.ai の Settings &gt; SDK tokens で発行した 48文字のトークン（mgst_...）を登録してください。</string>
     <string name="setup_step1_next">次へ：ペアリング ▶</string>
     <string name="setup_step1_enter_on_screen">画面でトークンを入力</string>
@@ -234,4 +234,15 @@
     <string name="settings_accessibility_action">ユーザー補助設定を開く</string>
     <string name="standby_apps">アプリ</string>
     <string name="standby_pressure">%1$d hPa</string>
+    <string name="settings_row_nfc_mode">NFCタグでモード切替</string>
+    <string name="settings_row_nfc_register">直近のタグを登録</string>
+    <string name="settings_nfc_register_study">勉強</string>
+    <string name="settings_nfc_register_sleep">おやすみ</string>
+    <string name="settings_nfc_register_normal">通常</string>
+    <string name="settings_nfc_last_tag">直近のタグ: %1$s…</string>
+    <string name="settings_home_held">Echo Museがホームアプリだよ。</string>
+    <string name="settings_ble_no_permission">Bluetoothスキャン権限が許可されていないよ</string>
+    <string name="settings_ble_bluetooth_off">Bluetoothがオフだよ</string>
+    <string name="settings_ble_scan_failed">直近のBLEスキャンに失敗したよ（在室は不明）</string>
+    <string name="settings_ble_ok">BLEスキャンの準備ができているよ</string>
 </resources>

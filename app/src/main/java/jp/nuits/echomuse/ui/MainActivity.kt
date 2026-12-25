@@ -357,6 +357,8 @@ class MainActivity : Activity() {
     private lateinit var motionSensitivityButton: TextView
     private lateinit var bleTargetStatus: TextView
     private lateinit var nfcStatus: TextView
+    private lateinit var nfcSwitch: android.widget.Switch
+    private lateinit var homeStatus: TextView
     private lateinit var usbStatus: TextView
     private lateinit var dndStatus: TextView
     private lateinit var dndButton: TextView
@@ -440,12 +442,50 @@ class MainActivity : Activity() {
         setIntent(intent)
         ensureScreenUnlockedAndAwake()
         applyImmersiveFullscreen()
+        ensureResidentService()
         handleExtraIntent(intent)
     }
 
-    /** Screen-capture consent and local speech recognition entry points. */
+    /**
+     * Idempotently (re)start the resident service from the foreground:
+     * resume-notification taps and returning after granting the mic
+     * permission both land here. Without mic permission the microphone
+     * FGS type would be refused, so wait for the grant.
+     */
+    private fun ensureResidentService() {
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            return
+        }
+        try {
+            EchoMuseService.start(this)
+        } catch (e: Exception) {
+            android.util.Log.w("EchoMuse", "resident service start refused: ${e.message}")
+        }
+    }
+
+    /**
+     * Screen-capture consent and local speech recognition entry points.
+     * MainActivity is exported, so extras are honoured only with a
+     * one-time nonce minted in-process (or a pending internal command);
+     * other apps cannot trigger consent dialogs or speech recognition.
+     * Extras are removed after handling so rotation/relaunch cannot
+     * replay them.
+     */
     private fun handleExtraIntent(intent: Intent?) {
-        if (intent?.getBooleanExtra(ScreenCapture.EXTRA_REQUEST, false) == true) {
+        if (intent == null) return
+        val wantsCapture = intent.getBooleanExtra(ScreenCapture.EXTRA_REQUEST, false)
+        val wantsSpeech = intent.getBooleanExtra(ScreenCapture.EXTRA_SPEECH, false)
+        if (!wantsCapture && !wantsSpeech) return
+        val nonceOk = ScreenCapture.consumeNonce(
+            intent.getStringExtra(ScreenCapture.EXTRA_NONCE),
+        )
+        intent.removeExtra(ScreenCapture.EXTRA_REQUEST)
+        intent.removeExtra(ScreenCapture.EXTRA_SPEECH)
+        intent.removeExtra(ScreenCapture.EXTRA_NONCE)
+        if (!nonceOk) return
+        if (wantsCapture) {
             try {
                 @Suppress("DEPRECATION")
                 startActivityForResult(ScreenCapture.consentIntent(this), REQ_SCREEN_CAPTURE)
@@ -453,7 +493,7 @@ class MainActivity : Activity() {
                 ScreenCapture.storeConsent(RESULT_CANCELED, null)
             }
         }
-        if (intent?.getBooleanExtra(ScreenCapture.EXTRA_SPEECH, false) == true) {
+        if (wantsSpeech) {
             startLocalSpeechRecognition()
         }
     }
@@ -580,12 +620,17 @@ class MainActivity : Activity() {
         renderState(EchoMuseRuntime.state.value)
         applyImmersiveFullscreen()
         EchoMuseRuntime.refreshPermissions()
+        ensureResidentService()
         val permissions = EchoMuseRuntime.commandPermissions
         permissions.openSettings = ::openCommandSettings
         val command = permissions.takeOnReturn() ?: return
         uiScope.launch {
             val message = withContext(Dispatchers.IO) {
-                if (command.camera) {
+                if (command.qrScan) {
+                    command.retrySuspend(SystemClock.elapsedRealtime(), this@MainActivity) { _, _, owner ->
+                        EchoMuseRuntime.executeQrScanCommand(owner)
+                    }
+                } else if (command.camera) {
                     command.retrySuspend(SystemClock.elapsedRealtime(), this@MainActivity) { _, params, owner ->
                         EchoMuseRuntime.executeCameraSnapshotCommand(owner, params.optString("caption"), params.optString("facing", "front"))
                     }
@@ -742,6 +787,7 @@ class MainActivity : Activity() {
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         EchoMuseRuntime.refreshPermissions()
+        ensureResidentService()
     }
 
     private fun buildLayout() {
@@ -949,7 +995,9 @@ class MainActivity : Activity() {
         // Cards (notice, timer, dashboard) between clock and talk button,
         // on the 8dp grid from the design-learning preferences.
         val cardsY = clockY + dp(152)
-        val cardsBottom = h - dp(112)
+        // Reserve the apps button row (h-164..h-116) and talk button
+        // below: cards must end above the apps button, not under it.
+        val cardsBottom = h - dp(172)
         cardsHeightDp = ((cardsBottom - cardsY) / resources.displayMetrics.density).toInt()
         standbyCards = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
         panel.place(standbyCards, margin, cardsY, w - margin * 2, (cardsBottom - cardsY).coerceAtLeast(0))
@@ -1527,6 +1575,20 @@ class MainActivity : Activity() {
             }
         }
         nfcStatus = nfcBlock.first
+        nfcSwitch = featureSwitch(getString(R.string.settings_row_nfc_mode)) {
+            EchoMuseRuntime.setNfcModeEnabled(it)
+        }
+        row(getString(R.string.settings_row_nfc_mode)).addView(nfcSwitch, dp(72), dp(52))
+        val nfcRegister = row(getString(R.string.settings_row_nfc_register))
+        nfcRegister.option(getString(R.string.settings_nfc_register_study)) {
+            EchoMuseRuntime.registerLastNfcTag("study")
+        }
+        nfcRegister.option(getString(R.string.settings_nfc_register_sleep)) {
+            EchoMuseRuntime.registerLastNfcTag("sleep")
+        }
+        nfcRegister.option(getString(R.string.settings_nfc_register_normal)) {
+            EchoMuseRuntime.registerLastNfcTag("normal")
+        }
         val usbBlock = statusBlock(R.string.settings_row_usb, R.string.settings_dnd_action) {
             try {
                 startActivity(Intent(Settings.ACTION_DEVICE_INFO_SETTINGS))
@@ -1563,7 +1625,8 @@ class MainActivity : Activity() {
             } catch (_: Exception) {
             }
         }
-        homeBlock.first.text = getString(R.string.settings_home_status)
+        homeStatus = homeBlock.first
+        homeStatus.text = getString(R.string.settings_home_status)
         val speechBlock = statusBlock(
             R.string.settings_row_speech,
             R.string.settings_speech_action,
@@ -1683,7 +1746,8 @@ class MainActivity : Activity() {
             setSelection(text.length)
             typeface = Typeface.MONOSPACE
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD or
+                InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
             imeOptions = EditorInfo.IME_FLAG_NO_EXTRACT_UI or EditorInfo.IME_ACTION_DONE
             setSingleLine(true)
             addTextChangedListener(object : TextWatcher {
@@ -2007,7 +2071,8 @@ class MainActivity : Activity() {
             noticeTitle.text = notice.title
             noticeBody.text = notice.body
             noticeBody.visibility = if (notice.body.isEmpty()) View.GONE else View.VISIBLE
-            usedDp += 72 + StandbyLayoutMath.CARD_GAP_DP
+            usedDp += StandbyLayoutMath.noticeCardHeightDp(notice.body.isNotEmpty()) +
+                StandbyLayoutMath.CARD_GAP_DP
             if (noticeKey != lastNoticeKey) {
                 lastNoticeKey = noticeKey
                 animateCardIn(noticeCard, st.reducedMotionEnabled)
@@ -2020,7 +2085,7 @@ class MainActivity : Activity() {
             timerCard.visibility = View.VISIBLE
             timerCard.background = cardBackground(highPriority = true)
             timerText.text = getString(R.string.standby_timer_done, st.timerAlertText)
-            usedDp += 56 + StandbyLayoutMath.CARD_GAP_DP
+            usedDp += StandbyLayoutMath.TIMER_CARD_DP + StandbyLayoutMath.CARD_GAP_DP
         } else if (nextTimer != null) {
             timerCard.visibility = View.VISIBLE
             timerCard.background = cardBackground()
@@ -2030,7 +2095,7 @@ class MainActivity : Activity() {
             } else {
                 "$remaining  ${nextTimer.label}"
             }
-            usedDp += 56 + StandbyLayoutMath.CARD_GAP_DP
+            usedDp += StandbyLayoutMath.TIMER_CARD_DP + StandbyLayoutMath.CARD_GAP_DP
         } else {
             timerCard.visibility = View.GONE
         }
@@ -2050,7 +2115,11 @@ class MainActivity : Activity() {
                 dashboardCard.background = cardBackground()
                 dashboardTitle.text = dashboard.title
                 dashboardTitle.visibility = if (dashboard.title.isEmpty()) View.GONE else View.VISIBLE
-                dashboardLines.text = dashboard.lines.take(maxLines).joinToString("\n")
+                val displayLines = jp.nuits.echomuse.service.StandbyLayoutMath
+                    .dashboardDisplayLines(dashboard.lines, maxLines)
+                dashboardLines.maxLines = maxLines.coerceAtLeast(1)
+                dashboardLines.ellipsize = TextUtils.TruncateAt.END
+                dashboardLines.text = displayLines.joinToString("\n")
                 dashboardLines.visibility = if (maxLines <= 0) View.GONE else View.VISIBLE
                 val key = dashboard.title + "|" + dashboard.lines.joinToString("|") + "|" + maxLines
                 if (key != lastDashboardKey) {
@@ -2165,7 +2234,7 @@ class MainActivity : Activity() {
                 setupStepHeader.text = getString(R.string.setup_step1_header)
                 setupTitle.text = getString(R.string.setup_step1_title)
                 setupStatus.text = if (st.hasSdkToken) {
-                    getString(R.string.setup_step1_registered, st.sdkTokenMasked, st.sdkTokenFingerprint)
+                    getString(R.string.setup_step1_registered, st.sdkTokenFingerprint)
                 } else {
                     getString(R.string.setup_step1_prompt)
                 }
@@ -2289,11 +2358,18 @@ class MainActivity : Activity() {
                 getString(R.string.settings_motion_sensitivity) + " " + st.motionSensitivity
         }
         if (::bleTargetStatus.isInitialized) {
-            bleTargetStatus.text = if (st.bleTarget.isBlank()) {
+            bleTargetStatus.text = (if (st.bleTarget.isBlank()) {
                 getString(R.string.settings_ble_target_none)
             } else {
                 st.bleTarget + if (st.blePresent) " (present)" else ""
-            }
+            }) + "\n" + getString(
+                when {
+                    !st.bleScanPermissionGranted -> R.string.settings_ble_no_permission
+                    !st.bleBluetoothEnabled -> R.string.settings_ble_bluetooth_off
+                    st.bleLastScanFailed -> R.string.settings_ble_scan_failed
+                    else -> R.string.settings_ble_ok
+                },
+            )
         }
         if (::nfcStatus.isInitialized) {
             nfcStatus.text = getString(
@@ -2302,6 +2378,17 @@ class MainActivity : Activity() {
                     !st.nfcEnabled -> R.string.settings_nfc_off
                     else -> R.string.settings_nfc_on
                 }
+            ) + if (st.lastNfcTagId.isNotEmpty()) {
+                "\n" + getString(R.string.settings_nfc_last_tag, st.lastNfcTagId.take(8))
+            } else {
+                ""
+            }
+        }
+        if (::nfcSwitch.isInitialized) nfcSwitch.isChecked = st.nfcModeEnabled
+        if (::homeStatus.isInitialized) {
+            homeStatus.text = getString(
+                if (st.homeRoleHeld) R.string.settings_home_held
+                else R.string.settings_home_status,
             )
         }
         if (::usbStatus.isInitialized) {

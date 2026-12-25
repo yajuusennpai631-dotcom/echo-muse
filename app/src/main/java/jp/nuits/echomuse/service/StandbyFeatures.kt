@@ -108,10 +108,42 @@ data class NoticeState(
 }
 
 internal object NoticeMath {
-    /** Drops expired notices, replaces same-id ones, keeps the newest few. */
+    data class UpsertResult(
+        val notices: List<NoticeState>,
+        /** True when [next] was kept; false when the cap dropped it. */
+        val kept: Boolean,
+        val droppedCount: Int,
+    )
+
+    /**
+     * Drops expired notices, replaces same-id ones, and when over the cap
+     * drops lowest-priority (then soonest-expiring) notices first — a new
+     * high-priority notice is never silently discarded for old low ones,
+     * and the caller learns when its notice did not fit.
+     */
+    fun upsertWithResult(
+        current: List<NoticeState>,
+        next: NoticeState,
+        nowMs: Long,
+    ): UpsertResult {
+        val merged = current.filter { it.isActive(nowMs) && it.id != next.id } + next
+        if (merged.size <= NoticeState.MAX_NOTICES) {
+            return UpsertResult(merged, kept = true, droppedCount = 0)
+        }
+        val ranked = merged.sortedWith(
+            compareByDescending<NoticeState> { it.priority }
+                .thenByDescending { it.expiresAtMs },
+        )
+        val keptList = ranked.take(NoticeState.MAX_NOTICES)
+        return UpsertResult(
+            notices = keptList.sortedBy { it.expiresAtMs },
+            kept = keptList.any { it.id == next.id },
+            droppedCount = merged.size - keptList.size,
+        )
+    }
+
     fun upsert(current: List<NoticeState>, next: NoticeState, nowMs: Long): List<NoticeState> =
-        (current.filter { it.isActive(nowMs) && it.id != next.id } + next)
-            .takeLast(NoticeState.MAX_NOTICES)
+        upsertWithResult(current, next, nowMs).notices
 
     fun prune(current: List<NoticeState>, nowMs: Long): List<NoticeState> =
         current.filter { it.isActive(nowMs) }
@@ -187,10 +219,70 @@ internal object TimerMath {
         }
     }
 
-    fun upsert(current: List<TimerEntry>, next: TimerEntry): List<TimerEntry> =
-        (current.filter { it.id != next.id } + next)
+    data class UpsertResult(
+        val timers: List<TimerEntry>,
+        val kept: Boolean,
+        val droppedCount: Int,
+    )
+
+    /**
+     * Keeps the soonest [TimerEntry.MAX_TIMERS]; the caller is told when
+     * the new entry did not fit instead of it vanishing silently.
+     */
+    fun upsertWithResult(current: List<TimerEntry>, next: TimerEntry): UpsertResult {
+        val merged = (current.filter { it.id != next.id } + next)
             .sortedBy { it.triggerAtMs }
-            .take(TimerEntry.MAX_TIMERS)
+        val keptList = merged.take(TimerEntry.MAX_TIMERS)
+        return UpsertResult(
+            timers = keptList,
+            kept = keptList.any { it.id == next.id },
+            droppedCount = merged.size - keptList.size,
+        )
+    }
+
+    fun upsert(current: List<TimerEntry>, next: TimerEntry): List<TimerEntry> =
+        upsertWithResult(current, next).timers
+
+    const val MAX_TIMER_SECONDS = 7L * 24 * 3600
+
+    /**
+     * Overflow-safe total seconds for timer.set; null when out of range.
+     * Huge minute values must not wrap around into a valid small timer.
+     */
+    fun totalTimerSeconds(minutes: Long, seconds: Long): Long? {
+        if (minutes < 0L || seconds < 0L) return null
+        if (minutes > MAX_TIMER_SECONDS / 60L) return null
+        val total = minutes * 60L + seconds
+        if (total <= 0L || total > MAX_TIMER_SECONDS) return null
+        return total
+    }
+
+    /** Unique id even for several timers created in the same millisecond. */
+    fun uniqueId(prefix: String, nowMs: Long, existingIds: Set<String>): String {
+        var candidate = "$prefix-$nowMs"
+        var suffix = 1
+        while (candidate in existingIds) {
+            suffix++
+            candidate = "$prefix-$nowMs-$suffix"
+        }
+        return candidate
+    }
+
+    enum class RestoreAction { RING, NOTIFY_ONLY, KEEP }
+
+    /** How long after the trigger a restored timer may still ring. */
+    const val RESTORE_RING_GRACE_MS = 10 * 60_000L
+
+    /**
+     * Restored (boot/update/process restart) timers: future ones keep
+     * waiting, recently-due ones ring, and long-overdue ones only post a
+     * notice instead of ringing out of nowhere hours later.
+     */
+    fun restoreAction(entry: TimerEntry, nowMs: Long): RestoreAction = when {
+        entry.triggerAtMs > nowMs -> RestoreAction.KEEP
+        nowMs - entry.triggerAtMs <= RESTORE_RING_GRACE_MS -> RestoreAction.RING
+        else -> RestoreAction.NOTIFY_ONLY
+    }
 }
 
 internal object AmbientLightMath {
@@ -300,6 +392,31 @@ internal object StandbyLayoutMath {
         val inner = availableDp - CARD_PADDING_DP * 2 - if (hasTitle) CARD_TITLE_DP else 0
         if (inner < CARD_LINE_DP) return 0
         return min(DashboardState.MAX_LINES, inner / CARD_LINE_DP)
+    }
+
+    const val NOTICE_TITLE_DP = 32
+    const val NOTICE_BODY_LINE_DP = 24
+    const val NOTICE_BODY_MAX_LINES = 2
+    const val TIMER_CARD_DP = 56
+
+    /**
+     * Real notice-card height: padding + title + up to two body lines.
+     * The old fixed 72dp under-counted two-line bodies and let the
+     * dashboard card slide under the apps/talk buttons.
+     */
+    fun noticeCardHeightDp(hasBody: Boolean): Int =
+        CARD_PADDING_DP * 2 + NOTICE_TITLE_DP +
+            if (hasBody) NOTICE_BODY_LINE_DP * NOTICE_BODY_MAX_LINES else 0
+
+    /**
+     * Dashboard lines to show within [maxLines], with an ellipsis line
+     * when content was cut so the user can tell lines are hidden.
+     */
+    fun dashboardDisplayLines(lines: List<String>, maxLines: Int): List<String> {
+        if (maxLines <= 0) return emptyList()
+        if (lines.size <= maxLines) return lines
+        if (maxLines == 1) return listOf("…")
+        return lines.take(maxLines - 1) + "…"
     }
 }
 

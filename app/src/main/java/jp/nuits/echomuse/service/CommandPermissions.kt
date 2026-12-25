@@ -25,7 +25,8 @@ internal class CommandPermissions {
         val facing: String? = null,
     ) {
         val brightness get() = name == "display.set_brightness"
-        val camera get() = name == "camera.snapshot"
+        val camera get() = name == "camera.snapshot" || name == "qr.scan"
+        val qrScan get() = name == "qr.scan"
         fun expired(now: Long) = now - started >= MAX_WAIT_MS
 
         private fun params(): JSONObject {
@@ -54,6 +55,11 @@ internal class CommandPermissions {
             return when (name) {
                 "display.set_brightness" -> AppStrings.format(context, R.string.perm_brightness_set, "Screen brightness set to %1\$d%%", percent ?: 0)
                 "camera.snapshot" -> AppStrings.get(context, R.string.perm_camera_sent, "Photo taken and sent")
+                "qr.scan" -> if (payload.optBoolean("found")) {
+                    "QRコードを読み取ったよ"
+                } else {
+                    "QRコードが見つからなかったよ"
+                }
                 "media.now_playing" -> listOf(payload.optString("title"), payload.optString("artist"))
                     .filter { it.isNotBlank() }.joinToString("  /  ")
                     .ifEmpty { AppStrings.get(context, R.string.perm_no_track_info, "No track title or artist information") }

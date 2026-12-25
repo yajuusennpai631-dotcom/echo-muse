@@ -68,29 +68,91 @@ internal object NotificationFilter {
     )
 
     private val codeKeywords = listOf(
-        "認証", "確認コード", "ワンタイム", "verification", "otp", "passcode",
-        "security code", "認証コード", "コードは", "code is",
+        "認証", "確認コード", "確認番号", "ワンタイム", "パスコード",
+        "認証コード", "コードは", "暗証番号", "セキュリティコード",
+        "verification", "otp", "passcode", "security code", "code is",
+        "login code", "one-time password", "one time password",
+        "one-time code", "one time code", "pin code", "pinコード",
+        "authentication code", "confirmation code", "access code",
     )
+
+    /**
+     * Full-width digits/letters -> half-width, zero-width characters
+     * removed. "１２３４５６" and "12\u200B3456" are codes too.
+     */
+    fun normalizeDigits(value: String): String = buildString(value.length) {
+        for (ch in value) {
+            when {
+                ch in '０'..'９' -> append('0' + (ch - '０'))
+                ch in 'Ａ'..'Ｚ' -> append('A' + (ch - 'Ａ'))
+                ch in 'ａ'..'ｚ' -> append('a' + (ch - 'ａ'))
+                ch == '\u200B' || ch == '\u200C' || ch == '\u200D' ||
+                    ch == '\uFEFF' || ch == '\u00AD' -> Unit
+                else -> append(ch)
+            }
+        }
+    }
+
+    // Digit groups joined by spaces/hyphens/dots: "123 456", "12-34-56".
+    private val separatedDigits = Regex("""\d(?:[ \-.]?\d)+""")
     private val digitRun = Regex("""\d{4,8}""")
-    private val longDigitRun = Regex("""\d{6,}""")
+
+    /** Digit counts of every (possibly separated) digit sequence. */
+    private fun digitSequenceLengths(normalized: String): List<Int> =
+        separatedDigits.findAll(normalized)
+            .map { match -> match.value.count { it.isDigit() } }
+            .toList()
 
     /** True when the notification looks like it carries an auth code. */
     fun looksLikeAuthCode(title: String, text: String): Boolean {
-        val body = "$title $text"
+        // ISO dates are not codes; strip them before digit analysis.
+        val body = normalizeDigits("$title $text")
+            .replace(Regex("""\d{4}-\d{1,2}-\d{1,2}"""), " ")
         val lower = body.lowercase()
-        if (codeKeywords.any { it in lower } && digitRun.containsMatchIn(body)) return true
-        // A bare 6-digit number with almost nothing else is usually a code.
+        val sequences = digitSequenceLengths(body)
+        val hasKeyword = codeKeywords.any { it in lower } ||
+            Regex("""(^|[^a-z])pin([^a-z]|$)""").containsMatchIn(lower)
+        if (hasKeyword && sequences.any { it in 4..10 }) return true
+        // A bare 4-8 digit number (separators included) with almost
+        // nothing else is usually a code.
         val digitsOnly = body.replace(Regex("""\D"""), "")
-        return digitsOnly.length in 4..8 && body.trim().length <= 24 &&
-            digitRun.containsMatchIn(body)
+        return digitsOnly.length in 4..8 && body.trim().length <= 28 &&
+            sequences.any { it in 4..8 }
     }
 
-    /** Mask long digit runs (phone numbers, codes) before storing/showing. */
-    fun maskDigits(value: String): String =
-        longDigitRun.replace(value) { "•".repeat(it.value.length) }
+    /**
+     * Mask digit sequences totalling 6+ digits (separators included) and
+     * 4-5 digit sequences near an auth keyword, before any truncation.
+     */
+    fun maskDigits(value: String): String {
+        val normalized = normalizeDigits(value)
+        val lower = normalized.lowercase()
+        val keywordRanges = codeKeywords.flatMap { keyword ->
+            generateSequence(lower.indexOf(keyword)) { from ->
+                if (from < 0) null else lower.indexOf(keyword, from + 1)
+            }.takeWhile { it >= 0 }
+                .map { it until it + keyword.length }
+                .toList()
+        }
+        return separatedDigits.replace(normalized) { match ->
+            val digitCount = match.value.count { it.isDigit() }
+            val nearKeyword = keywordRanges.any { range ->
+                kotlin.math.abs(range.first - match.range.last) <= 24 ||
+                    kotlin.math.abs(match.range.first - range.last) <= 24
+            }
+            val isDate = Regex("""\d{4}-\d{1,2}-\d{1,2}""").matches(match.value)
+            if (!isDate && (digitCount >= 6 || (digitCount in 4..5 && nearKeyword))) {
+                "•".repeat(match.value.length)
+            } else {
+                match.value
+            }
+        }
+    }
 
     fun sanitize(title: String, text: String): Pair<String, String> =
-        maskDigits(title.trim().take(80)) to maskDigits(text.trim().take(240))
+        // Mask first, truncate after: cutting first could split a code
+        // into a harmless-looking fragment that then leaks.
+        maskDigits(title.trim()).take(80) to maskDigits(text.trim()).take(240)
 }
 
 internal object NotificationInbox {
@@ -101,16 +163,54 @@ internal object NotificationInbox {
     @Volatile
     var listener: ((InboxNotification) -> Unit)? = null
 
-    fun add(entry: InboxNotification) {
+    /**
+     * Adds [entry]; returns false (and does not call the listener) when an
+     * identical package+title+text notification is already the latest for
+     * that app, so re-posted/updated notifications cannot flood the chat,
+     * cards or TTS.
+     */
+    fun add(entry: InboxNotification): Boolean {
+        val duplicate = entries.any {
+            it.packageName == entry.packageName &&
+                it.title == entry.title && it.text == entry.text
+        }
         entries.removeAll { it.packageName == entry.packageName && it.title == entry.title }
         entries.add(0, entry)
         while (entries.size > MAX_ENTRIES) entries.removeAt(entries.lastIndex)
+        if (duplicate) return false
         listener?.invoke(entry)
+        return true
     }
 
     fun list(limit: Int = 10): List<InboxNotification> = entries.take(limit.coerceIn(1, MAX_ENTRIES))
 
+    /** Drop everything from one app (whitelist removal). */
+    fun removePackage(packageName: String) {
+        entries.removeAll { it.packageName == packageName }
+    }
+
     fun clear() = entries.clear()
+}
+
+/**
+ * Sliding-window rate limiter for notification forwarding: at most
+ * [maxPerWindow] forwards per [windowMs] across all apps combined.
+ */
+internal class ForwardRateLimiter(
+    private val maxPerWindow: Int = 6,
+    private val windowMs: Long = 60_000L,
+) {
+    private val stamps = ArrayDeque<Long>()
+
+    @Synchronized
+    fun tryAcquire(nowMs: Long): Boolean {
+        while (stamps.isNotEmpty() && nowMs - stamps.first() >= windowMs) {
+            stamps.removeFirst()
+        }
+        if (stamps.size >= maxPerWindow) return false
+        stamps.addLast(nowMs)
+        return true
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -181,6 +281,45 @@ internal object MotionMath {
 // Local TTS (feature 7)
 // ---------------------------------------------------------------------------
 
+/**
+ * Pure gate for TTS: cooldown between utterances, duplicate suppression
+ * and a small queue cap, so a notification flood cannot turn into a
+ * speech flood. Unit-tested without an engine.
+ */
+internal class TtsGate(
+    private val cooldownMs: Long = 4_000L,
+    private val maxQueue: Int = 3,
+    private val duplicateWindowMs: Long = 60_000L,
+) {
+    private var lastSpokenAtMs = Long.MIN_VALUE / 2
+    private var queued = 0
+    private val recent = ArrayDeque<Pair<String, Long>>()
+
+    /** Returns true when [text] may be spoken/queued now. */
+    @Synchronized
+    fun tryAccept(text: String, nowMs: Long, engineBusy: Boolean): Boolean {
+        while (recent.isNotEmpty() && nowMs - recent.first().second >= duplicateWindowMs) {
+            recent.removeFirst()
+        }
+        if (recent.any { it.first == text }) return false
+        if (engineBusy) {
+            if (queued >= maxQueue) return false
+            queued++
+        } else {
+            if (nowMs - lastSpokenAtMs < cooldownMs) return false
+            lastSpokenAtMs = nowMs
+        }
+        recent.addLast(text to nowMs)
+        return true
+    }
+
+    @Synchronized
+    fun onUtteranceDone(nowMs: Long) {
+        if (queued > 0) queued--
+        lastSpokenAtMs = nowMs
+    }
+}
+
 internal class TtsSpeaker(private val context: Context) {
     @Volatile
     private var tts: TextToSpeech? = null
@@ -190,30 +329,53 @@ internal class TtsSpeaker(private val context: Context) {
     @Volatile
     var japaneseAvailable: Boolean = false
         private set
+    @Volatile
+    private var initFailed: Boolean = false
+    @Volatile
+    private var pendingText: String? = null
+    private val gate = TtsGate()
 
     fun ensureInit() {
-        if (tts != null) return
+        if (tts != null && !initFailed) return
+        if (initFailed) {
+            // A failed engine must not wedge TTS forever: drop it so the
+            // next speak() retries initialization from scratch.
+            try {
+                tts?.shutdown()
+            } catch (_: Exception) {
+            }
+            tts = null
+            initFailed = false
+            ready = false
+        }
         try {
             tts = TextToSpeech(context.applicationContext) { status ->
-            if (status == TextToSpeech.SUCCESS) {
-                val result = tts?.setLanguage(Locale.JAPANESE)
-                japaneseAvailable = result != TextToSpeech.LANG_MISSING_DATA &&
-                    result != TextToSpeech.LANG_NOT_SUPPORTED
-                if (!japaneseAvailable) tts?.language = Locale.getDefault()
-                ready = true
-            }
+                if (status == TextToSpeech.SUCCESS) {
+                    val result = tts?.setLanguage(Locale.JAPANESE)
+                    japaneseAvailable = result != TextToSpeech.LANG_MISSING_DATA &&
+                        result != TextToSpeech.LANG_NOT_SUPPORTED
+                    if (!japaneseAvailable) tts?.language = Locale.getDefault()
+                    ready = true
+                    // Speak the most recent text that arrived while the
+                    // engine was initializing instead of dropping it.
+                    pendingText?.let { pending ->
+                        pendingText = null
+                        speakNow(pending)
+                    }
+                } else {
+                    ready = false
+                    initFailed = true
+                }
             }
         } catch (_: Exception) {
             tts = null
             ready = false
+            initFailed = true
         }
     }
 
-    /** Returns a status string for command results. */
-    fun speak(text: String): String {
-        ensureInit()
+    private fun speakNow(text: String): String {
         val engine = tts ?: return "unavailable"
-        if (!ready) return "initializing"
         val result = try {
             engine.speak(text.take(300), TextToSpeech.QUEUE_ADD, null, "echomuse-tts")
         } catch (_: Exception) {
@@ -224,6 +386,38 @@ internal class TtsSpeaker(private val context: Context) {
             !japaneseAvailable -> "spoken_without_japanese_voice"
             else -> "spoken"
         }
+    }
+
+    /** Returns a status string for command results. */
+    fun speak(text: String): String {
+        val trimmed = text.trim().take(300)
+        if (trimmed.isEmpty()) return "empty"
+        ensureInit()
+        if (tts == null) {
+            pendingText = trimmed
+            return "unavailable"
+        }
+        if (!ready) {
+            // Keep only the latest utterance for when init completes.
+            pendingText = trimmed
+            return "initializing"
+        }
+        val busy = try {
+            tts?.isSpeaking == true
+        } catch (_: Exception) {
+            false
+        }
+        if (!gate.tryAccept(trimmed, System.currentTimeMillis(), busy)) {
+            return "suppressed_duplicate_or_cooldown"
+        }
+        val result = speakNow(trimmed)
+        if (result == "failed") {
+            gate.onUtteranceDone(System.currentTimeMillis())
+            // Engine may have died; allow re-init on the next call.
+            initFailed = true
+            ready = false
+        }
+        return result
     }
 }
 
@@ -249,6 +443,32 @@ internal object QrDecoder {
     }
 }
 
+/** QR payloads that carry secrets must never be shown/stored verbatim. */
+internal object QrSensitivity {
+    private val sensitivePrefixes = listOf(
+        "wifi:", "otpauth://", "bitcoin:", "ethereum:", "begin:vcard",
+        "smsto:", "sms:", "tel:", "mailto:",
+    )
+
+    fun isSensitive(text: String): Boolean {
+        val lower = text.trim().lowercase()
+        return sensitivePrefixes.any { lower.startsWith(it) } ||
+            "password" in lower || "secret=" in lower
+    }
+
+    /** Masked form safe for chat/cards: kind only, no payload. */
+    fun masked(text: String): String {
+        val lower = text.trim().lowercase()
+        val kind = when {
+            lower.startsWith("wifi:") -> "Wi-Fi設定"
+            lower.startsWith("otpauth://") -> "認証アプリ設定"
+            lower.startsWith("begin:vcard") -> "連絡先"
+            else -> "機微な内容"
+        }
+        return "（${kind}のQRコードのため内容は伏せたよ）"
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Simple device commands (features 3, 5, 8, 11, 14 + status)
 // ---------------------------------------------------------------------------
@@ -269,6 +489,9 @@ internal object ExtraCommands {
         "nfc.status" to "Report whether NFC hardware exists and is enabled. Tags switch study/sleep/normal modes.",
         "speech.status" to "Report whether on-device speech recognition is available for short commands.",
     )
+
+    private const val MAX_CLIPBOARD_CHARS = 4_000
+    private const val MAX_URL_CHARS = 2_048
 
     private val knownApps = mapOf(
         "youtube" to "com.google.android.youtube",
@@ -313,18 +536,35 @@ internal object ExtraCommands {
         }
         "clipboard.set" -> {
             val text = params.optString("text")
+            if (text.length > MAX_CLIPBOARD_CHARS) {
+                throw CommandFailure(
+                    "invalid_params",
+                    "clipboard text is limited to $MAX_CLIPBOARD_CHARS characters",
+                )
+            }
             val clipboard = context.getSystemService(ClipboardManager::class.java)
                 ?: throw CommandFailure("unavailable", "clipboard unavailable")
-            clipboard.setPrimaryClip(ClipData.newPlainText("Echo Muse", text))
+            val clip = ClipData.newPlainText("Echo Muse", text)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                // Mark as sensitive so the system clipboard preview hides it.
+                clip.description.extras = android.os.PersistableBundle().apply {
+                    putBoolean("android.content.extra.IS_SENSITIVE", true)
+                }
+            }
+            clipboard.setPrimaryClip(clip)
             JSONObject().put("result", "written").put("length", text.length)
         }
         "clipboard.get" -> {
             val clipboard = context.getSystemService(ClipboardManager::class.java)
                 ?: throw CommandFailure("unavailable", "clipboard unavailable")
-            val text = clipboard.primaryClip?.takeIf { it.itemCount > 0 }
+            val rawText = clipboard.primaryClip?.takeIf { it.itemCount > 0 }
                 ?.getItemAt(0)?.coerceToText(context)?.toString().orEmpty()
+            // Cap length and mask auth-code-like digit runs before the
+            // clipboard content leaves the device.
+            val text = NotificationFilter.maskDigits(rawText).take(MAX_CLIPBOARD_CHARS)
             JSONObject()
                 .put("text", text)
+                .put("truncated", rawText.length > MAX_CLIPBOARD_CHARS)
                 .put("foreground", activityResumed)
                 .put(
                     "note",
@@ -389,14 +629,22 @@ internal object ExtraCommands {
         return JSONObject().put("result", "vibrated").put("pattern", pattern)
     }
 
+    private val findRunning = java.util.concurrent.atomic.AtomicBoolean(false)
+
     private fun beep(context: Context) {
+        // One find-me session at a time; repeats do not stack volume changes.
+        if (!findRunning.compareAndSet(false, true)) return
         Thread {
             var tone: ToneGenerator? = null
+            val audio = context.getSystemService(AudioManager::class.java)
+            val stream = AudioManager.STREAM_ALARM
+            var previousVolume: Int? = null
             try {
-                val audio = context.getSystemService(AudioManager::class.java)
-                val stream = AudioManager.STREAM_ALARM
                 val max = audio?.getStreamMaxVolume(stream) ?: 0
-                if (max > 0) audio?.setStreamVolume(stream, max, 0)
+                if (max > 0 && audio != null) {
+                    previousVolume = audio.getStreamVolume(stream)
+                    audio.setStreamVolume(stream, max, 0)
+                }
                 tone = ToneGenerator(stream, 100)
                 repeat(5) {
                     tone.startTone(ToneGenerator.TONE_PROP_BEEP, 500)
@@ -405,6 +653,12 @@ internal object ExtraCommands {
             } catch (_: Exception) {
             } finally {
                 tone?.release()
+                // Always restore the alarm volume we borrowed.
+                try {
+                    previousVolume?.let { audio?.setStreamVolume(stream, it, 0) }
+                } catch (_: Exception) {
+                }
+                findRunning.set(false)
             }
         }.start()
     }
@@ -416,14 +670,22 @@ internal object ExtraCommands {
         val intent = context.packageManager.getLaunchIntentForPackage(packageName)
             ?: throw CommandFailure("not_found", "app not installed or not launchable: $packageName")
         intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        context.startActivity(intent)
+        try {
+            context.startActivity(intent)
+        } catch (e: Exception) {
+            throw CommandFailure("failed", "could not launch $packageName: ${e.message}")
+        }
         return JSONObject().put("launched", packageName)
     }
 
     private fun openBrowser(context: Context, url: String): JSONObject {
-        val uri = Uri.parse(url.trim())
-        if (uri.scheme !in listOf("http", "https")) {
-            throw CommandFailure("invalid_params", "only http/https URLs can be opened")
+        val trimmed = url.trim()
+        if (trimmed.length > MAX_URL_CHARS) {
+            throw CommandFailure("invalid_params", "URL is too long")
+        }
+        val uri = Uri.parse(trimmed)
+        if (uri.scheme !in listOf("http", "https") || uri.host.isNullOrBlank()) {
+            throw CommandFailure("invalid_params", "only http/https URLs with a host can be opened")
         }
         val intent = Intent(Intent.ACTION_VIEW, uri).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         try {
@@ -431,10 +693,18 @@ internal object ExtraCommands {
         } catch (e: Exception) {
             throw CommandFailure("failed", "could not open URL: ${e.message}")
         }
-        return JSONObject().put("opened", url.trim())
+        return JSONObject().put("opened", trimmed)
     }
 
     private fun setDnd(context: Context, mode: String): JSONObject {
+        // Validate arguments before touching permission state, so a bad
+        // mode is reported as bad input rather than a permission problem.
+        val filter = when (mode.lowercase()) {
+            "off" -> NotificationManager.INTERRUPTION_FILTER_ALL
+            "priority" -> NotificationManager.INTERRUPTION_FILTER_PRIORITY
+            "all" -> NotificationManager.INTERRUPTION_FILTER_NONE
+            else -> throw CommandFailure("invalid_params", "mode must be off, priority or all")
+        }
         val nm = context.getSystemService(NotificationManager::class.java)
             ?: throw CommandFailure("unavailable", "notification service unavailable")
         if (!nm.isNotificationPolicyAccessGranted) {
@@ -443,14 +713,26 @@ internal object ExtraCommands {
                 "Allow Do Not Disturb access for Echo Muse in Android Settings (settings screen has a shortcut)",
             )
         }
-        val filter = when (mode.lowercase()) {
-            "off" -> NotificationManager.INTERRUPTION_FILTER_ALL
-            "priority" -> NotificationManager.INTERRUPTION_FILTER_PRIORITY
-            "all" -> NotificationManager.INTERRUPTION_FILTER_NONE
-            else -> throw CommandFailure("invalid_params", "mode must be off, priority or all")
+        try {
+            nm.setInterruptionFilter(filter)
+        } catch (e: Exception) {
+            throw CommandFailure("failed", "could not set Do Not Disturb: ${e.message}")
         }
-        nm.setInterruptionFilter(filter)
-        return JSONObject().put("dnd_mode", mode.lowercase())
+        val applied = nm.currentInterruptionFilter == filter
+        return JSONObject()
+            .put("dnd_mode", mode.lowercase())
+            .put("applied", applied)
+    }
+
+    /** Result of a DND change for NFC mode switches: null on success. */
+    fun trySetDnd(context: Context, mode: String): String? = try {
+        val result = setDnd(context, mode)
+        if (result.optBoolean("applied", false)) null
+        else "おやすみモード（DND）の切り替えが反映されなかったよ"
+    } catch (e: CommandFailure) {
+        "おやすみモード（DND）を切り替えられなかったよ: ${e.message}"
+    } catch (_: Exception) {
+        "おやすみモード（DND）を切り替えられなかったよ"
     }
 
     fun usbList(context: Context): JSONObject {

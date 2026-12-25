@@ -47,6 +47,7 @@ internal class MotionWatcher(
         private set
 
     private val lock = Any()
+    private val generation = GenerationGuard()
     @Volatile private var failureCooldownUntilMs = 0L
 
     fun start() {
@@ -72,10 +73,19 @@ internal class MotionWatcher(
             null
         } ?: return
 
+        val gen = generation.next()
         val handlerThread = HandlerThread("echomuse-motion-watch").apply { start() }
         thread = handlerThread
         val handler = Handler(handlerThread.looper)
-        val imageReader = ImageReader.newInstance(WIDTH, HEIGHT, ImageFormat.YUV_420_888, 2)
+        val imageReader = try {
+            ImageReader.newInstance(WIDTH, HEIGHT, ImageFormat.YUV_420_888, 2)
+        } catch (e: Exception) {
+            Log.w(TAG, "motion watch reader failed", e)
+            thread = null
+            handlerThread.quitSafely()
+            failureCooldownUntilMs = System.currentTimeMillis() + FAILURE_COOLDOWN_MS
+            return
+        }
         reader = imageReader
         imageReader.setOnImageAvailableListener({ r ->
             try {
@@ -87,7 +97,7 @@ internal class MotionWatcher(
                         val frame = downsampleLuma(image)
                         val prev = prevFrame
                         prevFrame = frame
-                        if (prev != null &&
+                        if (prev != null && generation.isCurrent(gen) &&
                             MotionMath.changedFraction(prev, frame) >=
                             MotionMath.thresholdFor(sensitivity())
                         ) {
@@ -106,21 +116,25 @@ internal class MotionWatcher(
         try {
             manager.openCamera(cameraId, object : CameraDevice.StateCallback() {
                 override fun onOpened(camera: CameraDevice) {
-                    if (!watching) {
-                        camera.close()
-                        return
+                    synchronized(lock) {
+                        if (!watching || !generation.isCurrent(gen)) {
+                            camera.close()
+                            return
+                        }
+                        device = camera
                     }
-                    device = camera
                     @Suppress("DEPRECATION")
                     camera.createCaptureSession(
                         listOf(imageReader.surface),
                         object : CameraCaptureSession.StateCallback() {
                             override fun onConfigured(s: CameraCaptureSession) {
-                                if (!watching) {
-                                    s.close()
-                                    return
+                                synchronized(lock) {
+                                    if (!watching || !generation.isCurrent(gen)) {
+                                        s.close()
+                                        return
+                                    }
+                                    session = s
                                 }
-                                session = s
                                 val request = camera
                                     .createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW)
                                     .apply { addTarget(imageReader.surface) }
@@ -134,7 +148,7 @@ internal class MotionWatcher(
 
                             override fun onConfigureFailed(s: CameraCaptureSession) {
                                 s.close()
-                                failAndStop()
+                                if (generation.isCurrent(gen)) failAndStop()
                             }
                         },
                         handler,
@@ -143,12 +157,12 @@ internal class MotionWatcher(
 
                 override fun onDisconnected(camera: CameraDevice) {
                     camera.close()
-                    failAndStop()
+                    if (generation.isCurrent(gen)) failAndStop()
                 }
 
                 override fun onError(camera: CameraDevice, error: Int) {
                     camera.close()
-                    failAndStop()
+                    if (generation.isCurrent(gen)) failAndStop()
                 }
             }, handler)
         } catch (e: Exception) {
@@ -186,6 +200,10 @@ internal class MotionWatcher(
     }
 
     private fun stopLocked() {
+        // Invalidate every in-flight open/session callback first: a late
+        // onOpened from this generation must close its camera instead of
+        // adopting it after a restart.
+        generation.next()
         val wasWatching = watching
         watching = false
         prevFrame = null
@@ -233,6 +251,7 @@ internal class SensorReactions(
 ) : SensorEventListener {
     private var manager: SensorManager? = null
     private var registered = false
+    private var nextRegisterRetryMs = 0L
     private var proximityNearSinceMs = 0L
     private var lastGestureMs = 0L
     private var lastShakeMs = 0L
@@ -248,29 +267,49 @@ internal class SensorReactions(
 
     fun start() {
         if (registered) return
+        if (System.currentTimeMillis() < nextRegisterRetryMs) return
         val sm = sensorManager() ?: return
+        var anyRegistered = false
         try {
             listOf(
                 Sensor.TYPE_PROXIMITY to SensorManager.SENSOR_DELAY_NORMAL,
                 Sensor.TYPE_ACCELEROMETER to SensorManager.SENSOR_DELAY_UI,
                 Sensor.TYPE_PRESSURE to SensorManager.SENSOR_DELAY_NORMAL,
             ).forEach { (type, delay) ->
-                sm.getDefaultSensor(type)?.let { sm.registerListener(this, it, delay) }
+                sm.getDefaultSensor(type)?.let { sensor ->
+                    if (sm.registerListener(this, sensor, delay)) anyRegistered = true
+                }
             }
-            registered = true
+            registered = anyRegistered
+            if (!anyRegistered) {
+                nextRegisterRetryMs = System.currentTimeMillis() + REGISTER_RETRY_MS
+            }
         } catch (e: Exception) {
             Log.w("EchoMuse", "sensor register failed", e)
+            // Roll back partial registrations so listeners never leak
+            // half-registered after a mid-loop failure.
+            try {
+                sm.unregisterListener(this)
+            } catch (_: Exception) {
+            }
             registered = false
+            nextRegisterRetryMs = System.currentTimeMillis() + REGISTER_RETRY_MS
         }
     }
 
     fun stop() {
-        if (!registered) return
+        // Unregister unconditionally: a partial registration must not
+        // survive just because the flag was never set.
         try {
             manager?.unregisterListener(this)
         } catch (_: Exception) {
         }
         registered = false
+        proximityNearSinceMs = 0L
+    }
+
+    private companion object {
+        const val REGISTER_RETRY_MS = 30_000L
     }
 
     override fun onSensorChanged(event: SensorEvent) {
@@ -334,7 +373,13 @@ internal class BlePresence(
     @Volatile
     var present: Boolean = false
         private set
+
+    /** True when the last scan failed (vs. completed with nobody seen). */
+    @Volatile
+    var lastScanFailed: Boolean = false
+        private set
     private var scanning = false
+    private var scanGeneration = 0
     private var seenInWindow = false
     private var lastScanStartMs = 0L
     private val handler = Handler(android.os.Looper.getMainLooper())
@@ -363,6 +408,9 @@ internal class BlePresence(
 
         override fun onScanFailed(errorCode: Int) {
             scanning = false
+            // A failed scan says nothing about presence; it must not be
+            // treated as "nobody there" at the end of the window.
+            lastScanFailed = true
             Log.w(TAG, "BLE scan failed: $errorCode")
         }
     }
@@ -375,10 +423,29 @@ internal class BlePresence(
         }
     }
 
+    /** Permission needed to scan on this API level, or null pre-31. */
+    fun requiredPermission(): String? =
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S) {
+            Manifest.permission.BLUETOOTH_SCAN
+        } else {
+            Manifest.permission.ACCESS_FINE_LOCATION
+        }
+
+    fun hasScanPermission(): Boolean =
+        requiredPermission()?.let {
+            context.checkSelfPermission(it) == PackageManager.PERMISSION_GRANTED
+        } ?: true
+
+    fun isBluetoothEnabled(): Boolean = try {
+        context.getSystemService(BluetoothManager::class.java)?.adapter?.isEnabled == true
+    } catch (_: Exception) {
+        false
+    }
+
+    @android.annotation.SuppressLint("MissingPermission") // checked in hasScanPermission()
     private fun startScan(now: Long) {
-        if (context.checkSelfPermission(Manifest.permission.BLUETOOTH_SCAN) !=
-            PackageManager.PERMISSION_GRANTED
-        ) {
+        if (!hasScanPermission()) {
+            lastScanFailed = true
             return
         }
         val adapter = try {
@@ -395,7 +462,9 @@ internal class BlePresence(
         val scanner = adapter.bluetoothLeScanner ?: return
         lastScanStartMs = now
         seenInWindow = false
+        lastScanFailed = false
         scanning = true
+        val gen = ++scanGeneration
         try {
             scanner.startScan(
                 null,
@@ -410,12 +479,13 @@ internal class BlePresence(
             return
         }
         handler.postDelayed({
+            if (gen != scanGeneration) return@postDelayed
             try {
                 scanner.stopScan(callback)
             } catch (_: Exception) {
             }
             scanning = false
-            if (!seenInWindow && present) {
+            if (!lastScanFailed && !seenInWindow && present) {
                 present = false
                 try {
                     onPresenceChanged(false)
@@ -425,7 +495,9 @@ internal class BlePresence(
         }, SCAN_WINDOW_MS)
     }
 
+    @android.annotation.SuppressLint("MissingPermission") // stopScan only; guarded by try/catch
     fun stop() {
+        scanGeneration++
         handler.removeCallbacksAndMessages(null)
         if (scanning) {
             try {
@@ -435,6 +507,12 @@ internal class BlePresence(
             }
             scanning = false
         }
+        // Reset presence so a stale "present" cannot linger after the
+        // feature is switched off. No callback: absence handling dims
+        // the screen, which is the opposite of a reset; the runtime
+        // clears its own dim/presence state when disabling.
+        present = false
+        seenInWindow = false
     }
 
     private companion object {

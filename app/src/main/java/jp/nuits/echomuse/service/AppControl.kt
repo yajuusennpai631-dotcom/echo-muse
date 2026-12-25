@@ -20,11 +20,14 @@ import android.widget.TextView
 import jp.nuits.muse.protocol.CommandFailure
 import org.json.JSONArray
 import org.json.JSONObject
+import java.text.Normalizer
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.withLock
 
 /**
  * App control through an AccessibilityService, strictly on request.
@@ -54,23 +57,121 @@ internal object AppControlGuard {
         // Japanese
         "送信", "送る", "購入", "買う", "注文", "決済", "支払", "削除", "消去",
         "許可", "インストール", "アンインストール", "退会", "解約", "振込",
-        "送金", "出金", "入金", "確定する", "申し込", "契約", "同意して",
+        "送金", "出金", "入金", "確定", "申し込", "申込", "契約", "同意",
         "全て削除", "すべて削除", "アカウントを削除",
-        // English
+        "投稿", "承認", "決定", "登録", "課金", "承諾", "キャンセルする",
+        "予約する", "入会", "開始する", "実行する", "適用する", "保存して送信",
+        // English (base forms; inflections are generated below)
         "send", "buy", "purchase", "order", "checkout", "pay", "delete",
         "remove", "allow", "install", "uninstall", "transfer", "withdraw",
         "confirm payment", "place order", "subscribe", "sign up and pay",
+        "post", "submit", "approve", "accept", "agree", "authorize",
+        "authorise", "cancel", "confirm", "register", "apply", "book",
+        "charge", "enroll", "activate", "grant", "permit", "consent",
+        "sign up", "check out", "pay now", "buy now",
     )
 
+    /**
+     * NFKC-normalize (full-width -> half-width, compatibility forms), drop
+     * zero-width / format characters and all whitespace, and lowercase.
+     * "送 信", "ＳＥＮＤ" and "sen\u200Bd" must not slip past the guard.
+     */
+    fun normalizeLabel(label: String): String =
+        Normalizer.normalize(label, Normalizer.Form.NFKC)
+            .filterNot { ch ->
+                ch.isWhitespace() || ch == '\u200B' || ch == '\u200C' ||
+                    ch == '\u200D' || ch == '\uFEFF' || ch == '\u00AD' ||
+                    ch.category == CharCategory.FORMAT
+            }
+            .lowercase()
+
+    /** English inflections of a base word: -s/-es/-ed/-d/-ing, un-/re-. */
+    private fun englishForms(word: String): List<String> {
+        if (word.contains(' ') || word.contains('-')) return listOf(word.replace(" ", ""))
+        val forms = mutableSetOf(word)
+        forms += word + "s"
+        forms += word + "es"
+        forms += word + "d"
+        forms += word + "ed"
+        forms += word + "ing"
+        if (word.endsWith("e")) {
+            forms += word.dropLast(1) + "ing"
+            forms += word.dropLast(1) + "ed"
+        }
+        if (word.endsWith("y")) {
+            forms += word.dropLast(1) + "ies"
+            forms += word.dropLast(1) + "ied"
+        }
+        // Doubled final consonant: submit -> submitting/submitted.
+        if (word.length >= 3 && word.last() !in "aeiouwxy" &&
+            word[word.length - 2] in "aeiou" && word[word.length - 3] !in "aeiou"
+        ) {
+            forms += word + word.last() + "ing"
+            forms += word + word.last() + "ed"
+        }
+        val prefixed = forms.flatMap { listOf("un$it", "re$it") }
+        return (forms + prefixed).toList()
+    }
+
+    private val normalizedDangerous: List<String> by lazy {
+        dangerousWords.flatMap { word ->
+            if (word.all { it.code < 128 }) englishForms(word)
+            else listOf(normalizeLabel(word))
+        }.distinct()
+    }
+
     fun isDangerousLabel(label: String): Boolean {
-        val lower = label.trim().lowercase()
-        if (lower.isEmpty()) return false
-        return dangerousWords.any { word ->
+        val normalized = normalizeLabel(label)
+        if (normalized.isEmpty()) return false
+        return normalizedDangerous.any { word ->
             if (word.all { it.code < 128 }) {
-                // Whole-word-ish match for ASCII so "sender" is not "send".
-                Regex("""(^|[^a-z])${Regex.escape(word)}([^a-z]|$)""").containsMatchIn(lower)
+                // Whole-word-ish match for ASCII so "sender" is not "send",
+                // but "sendmessage" / "send_message" / "btn_send" still hit:
+                // a boundary is a non-letter or the edge of the string, and
+                // known suffix glue (message/now/button/btn) also counts.
+                Regex(
+                    "(^|[^a-z]|please)" + Regex.escape(word) +
+                        "([^a-z]|$|message|now|button|btn|all|account|payment|order" +
+                        "|subscription|membership|plan|this|please|here|today|and|to|continue)",
+                ).containsMatchIn(normalized)
             } else {
-                word in lower
+                word in normalized
+            }
+        }
+    }
+
+    /** True for any of [labels] (element + ancestors + subtree + view ids). */
+    fun anyDangerous(labels: Iterable<String>): Boolean =
+        labels.any { isDangerousLabel(it) }
+
+    private val sensitiveFieldHints = listOf(
+        "otp", "one_time", "onetime", "passcode", "password", "passwd",
+        "card", "card_number", "cardnumber", "credit_card", "creditcard",
+        "cvv", "cvc", "pin_code", "pincode", "security_code", "otp_code",
+        "認証コード", "確認コード", "確認番号", "パスコード", "パスワード",
+        "カード番号", "暗証番号",
+    )
+
+    /**
+     * Input fields whose id/hint/label suggest a secret (otp/card/cvv/
+     * password...) are treated like password fields: masked in element
+     * lists and refused for ui.input, even when isPassword is false.
+     */
+    fun isSensitiveField(viewId: String, hintOrLabel: String): Boolean {
+        val haystack = normalizeLabel(viewId + " " + hintOrLabel)
+        if (haystack.isEmpty()) return false
+        return sensitiveFieldHints.any { hint ->
+            val normalizedHint = normalizeLabel(hint)
+            if (normalizedHint.all { it.code < 128 }) {
+                // Token-ish match so "cardinal" is not "card".
+                Regex("(^|[^a-z])" + Regex.escape(normalizedHint) + "([^a-z]|$)")
+                    .containsMatchIn(haystack) ||
+                    (normalizedHint.length <= 4 &&
+                        (haystack.startsWith(normalizedHint) || haystack.endsWith(normalizedHint))) ||
+                    normalizedHint in haystack.replace("_", "").replace("-", "")
+                        .takeIf { normalizedHint.length >= 6 }.orEmpty()
+            } else {
+                normalizedHint in haystack
             }
         }
     }
@@ -85,7 +186,8 @@ internal object AppControlGuard {
 
     fun isBlockedPackage(packageName: String?): Boolean {
         val pkg = packageName?.lowercase().orEmpty()
-        if (pkg.isEmpty()) return false
+        // Fail closed: an unknown foreground package is never operated on.
+        if (pkg.isEmpty()) return true
         return blockedFragments.any { it in pkg }
     }
 
@@ -103,6 +205,8 @@ internal data class RawElement(
     val scrollable: Boolean,
     val password: Boolean,
     val bounds: List<Int>,
+    /** otp/card/cvv/password-like id or hint, even if not a password field. */
+    val sensitive: Boolean = false,
 )
 
 internal object ElementSummary {
@@ -133,8 +237,12 @@ internal object ElementSummary {
                 truncated = true
                 break
             }
-            val text = if (e.password) MASK else e.text.trim().take(MAX_TEXT_CHARS)
-            val desc = if (e.password) MASK else e.description.trim().take(MAX_TEXT_CHARS)
+            // Mask before truncating so a code split by the cut cannot leak,
+            // and apply the same auth-code / long-digit masking as
+            // notifications to every element label.
+            val masked = e.password || e.sensitive
+            val text = if (masked) MASK else NotificationFilter.maskDigits(e.text.trim()).take(MAX_TEXT_CHARS)
+            val desc = if (masked) MASK else NotificationFilter.maskDigits(e.description.trim()).take(MAX_TEXT_CHARS)
             val cost = text.length + desc.length + e.className.length + e.viewId.length + 40
             if (chars + cost > maxTotalChars && out.isNotEmpty()) {
                 truncated = true
@@ -151,7 +259,7 @@ internal object ElementSummary {
                 .put("clickable", e.clickable)
                 .put("editable", e.editable)
                 .put("scrollable", e.scrollable)
-                .put("password", e.password)
+                .put("password", e.password || e.sensitive)
                 .put("bounds", JSONArray(b))
                 .put(
                     "center",
@@ -274,10 +382,26 @@ internal object AppControlCommands {
     )
 
     private val mainHandler = Handler(Looper.getMainLooper())
+
+    /** ui.* commands run one at a time; overlapping taps cannot race guards. */
+    private val executeLock = ReentrantLock()
     @Volatile
     private var overlayView: TextView? = null
 
-    fun execute(context: Context, name: String, params: JSONObject): JSONObject {
+    fun execute(context: Context, name: String, params: JSONObject): JSONObject =
+        executeLock.withLock {
+            try {
+                executeGuarded(context, name, params)
+            } catch (e: CommandFailure) {
+                throw e
+            } catch (e: Exception) {
+                // Never let a malformed node tree / dead window crash the
+                // command channel; report a plain failure instead.
+                throw CommandFailure("failed", "画面操作に失敗したよ: ${e.javaClass.simpleName}")
+            }
+        }
+
+    private fun executeGuarded(context: Context, name: String, params: JSONObject): JSONObject {
         if (name == "ui.log") {
             return JSONObject()
                 .put("entries", JSONArray(AppControlLog.recent(context, 20)))
@@ -317,18 +441,47 @@ internal object AppControlCommands {
 
     // -- element listing ----------------------------------------------------
 
-    private fun collect(root: AccessibilityNodeInfo, cap: Int = 500): List<AccessibilityNodeInfo> {
+    private data class Collected(val nodes: List<AccessibilityNodeInfo>, val truncated: Boolean)
+
+    /**
+     * Breadth-first walk of *visible* nodes only. Invisible nodes
+     * (isVisibleToUser=false) and nodes with degenerate bounds are neither
+     * listed nor tappable, so a hidden "send" cannot be hit by text match
+     * and a visible one cannot hide behind an invisible twin.
+     */
+    private fun collect(root: AccessibilityNodeInfo, cap: Int = 500): Collected {
         val out = mutableListOf<AccessibilityNodeInfo>()
         val stack = ArrayDeque<AccessibilityNodeInfo>()
         stack.add(root)
-        while (stack.isNotEmpty() && out.size < cap) {
+        var truncated = false
+        while (stack.isNotEmpty()) {
+            if (out.size >= cap) {
+                truncated = true
+                break
+            }
             val node = stack.removeFirst()
-            out += node
+            if (isUsableNode(node)) out += node
             for (i in 0 until node.childCount) {
                 node.getChild(i)?.let { stack.add(it) }
             }
         }
-        return out
+        return Collected(out, truncated)
+    }
+
+    private fun boundsOf(node: AccessibilityNodeInfo): Rect {
+        val rect = Rect()
+        try {
+            node.getBoundsInScreen(rect)
+        } catch (_: Exception) {
+        }
+        return rect
+    }
+
+    private fun isUsableNode(node: AccessibilityNodeInfo): Boolean {
+        if (!node.isVisibleToUser) return false
+        val rect = boundsOf(node)
+        return rect.width() > 0 && rect.height() > 0 &&
+            rect.right > 0 && rect.bottom > 0
     }
 
     private fun rawOf(node: AccessibilityNodeInfo): RawElement {
@@ -344,12 +497,21 @@ internal object AppControlCommands {
             scrollable = node.isScrollable,
             password = node.isPassword,
             bounds = listOf(rect.left, rect.top, rect.right, rect.bottom),
+            sensitive = AppControlGuard.isSensitiveField(
+                node.viewIdResourceName.orEmpty(),
+                listOf(
+                    node.hintText?.toString().orEmpty(),
+                    node.contentDescription?.toString().orEmpty(),
+                ).joinToString(" "),
+            ),
         )
     }
 
     private fun elements(root: AccessibilityNodeInfo, pkg: String): JSONObject {
-        val nodes = collect(root)
-        val (items, truncated) = ElementSummary.summarize(nodes.map { rawOf(it) })
+        val collected = collect(root)
+        val (items, summaryTruncated) =
+            ElementSummary.summarize(collected.nodes.map { rawOf(it) })
+        val truncated = summaryTruncated || collected.truncated
         return JSONObject()
             .put("package", pkg)
             .put("elements", JSONArray(items))
@@ -368,6 +530,43 @@ internal object AppControlCommands {
         listOf(node.text?.toString().orEmpty(), node.contentDescription?.toString().orEmpty())
             .filter { it.isNotBlank() }
             .joinToString(" ")
+
+    /** Text + description + view id of one node (view ids like btn_send count). */
+    private fun guardLabelsOf(node: AccessibilityNodeInfo): List<String> = listOf(
+        node.text?.toString().orEmpty(),
+        node.contentDescription?.toString().orEmpty(),
+        node.viewIdResourceName.orEmpty().substringAfterLast('/'),
+    ).filter { it.isNotBlank() }
+
+    /** Labels of [node] and every ancestor up to the root. */
+    private fun ancestorLabels(node: AccessibilityNodeInfo): List<String> {
+        val out = mutableListOf<String>()
+        var current: AccessibilityNodeInfo? = node
+        var depth = 0
+        while (current != null && depth < 12) {
+            out += guardLabelsOf(current)
+            current = current.parent
+            depth++
+        }
+        return out
+    }
+
+    /** Labels of [node]'s whole subtree (bounded), for container buttons. */
+    private fun subtreeLabels(node: AccessibilityNodeInfo, cap: Int = 60): List<String> {
+        val out = mutableListOf<String>()
+        val stack = ArrayDeque<AccessibilityNodeInfo>()
+        stack.add(node)
+        var seen = 0
+        while (stack.isNotEmpty() && seen < cap) {
+            val current = stack.removeFirst()
+            seen++
+            if (current.isVisibleToUser) out += guardLabelsOf(current)
+            for (i in 0 until current.childCount) {
+                current.getChild(i)?.let { stack.add(it) }
+            }
+        }
+        return out
+    }
 
     private fun clickableAncestor(node: AccessibilityNodeInfo): AccessibilityNodeInfo {
         var current: AccessibilityNodeInfo? = node
@@ -390,63 +589,76 @@ internal object AppControlCommands {
         val confirm = params.optBoolean("confirm", false)
         val query = params.optString("text").trim()
         if (query.isNotEmpty()) {
-            val nodes = collect(root)
+            val nodes = collect(root).nodes
             val match = nodes.firstOrNull { node ->
                 val label = labelOf(node)
                 label.isNotBlank() && !node.isPassword &&
                     label.contains(query, ignoreCase = true)
             } ?: throw CommandFailure("not_found", "「$query」に合う要素が見つからなかったよ")
-            val label = labelOf(match)
-            if (AppControlGuard.isDangerousLabel(label) && !confirm) {
-                AppControlLog.append(context, "ui.tap", pkg, "refused dangerous: ${label.take(40)}")
+            val target = clickableAncestor(match)
+            // Judge what will actually be activated: the clickable
+            // ancestor's whole subtree plus the ancestor chain, so a
+            // harmless-looking child inside a "send" container (or a
+            // container whose own label is dangerous) still needs confirm.
+            val labels = subtreeLabels(target) + ancestorLabels(match)
+            if (AppControlGuard.anyDangerous(labels) && !confirm) {
+                AppControlLog.append(context, "ui.tap", pkg, "refused dangerous")
                 throw CommandFailure(
                     "confirmation_required",
-                    "「${label.take(60)}」は取り返しのつかない操作の可能性があるから、" +
+                    "その要素は取り返しのつかない操作の可能性があるから、" +
                         "mkに文面と操作を確認してから confirm=true で頼んでね。",
                 )
             }
-            val target = clickableAncestor(match)
-            val rect = Rect()
-            target.getBoundsInScreen(rect)
+            val rect = boundsOf(target)
             val clicked = target.isClickable &&
                 target.performAction(AccessibilityNodeInfo.ACTION_CLICK)
             val ok = clicked || gestureTap(service, rect.centerX().toFloat(), rect.centerY().toFloat())
-            AppControlLog.append(context, "ui.tap", pkg, label.take(40))
+            // The log keeps command + package only, never the tapped label.
+            AppControlLog.append(context, "ui.tap", pkg, "tapped by text")
             return JSONObject()
                 .put("tapped", ok)
-                .put("label", label.take(80))
+                .put("label", NotificationFilter.maskDigits(labelOf(match)).take(80))
                 .put("center", JSONArray(listOf(rect.centerX(), rect.centerY())))
         }
-        if (!params.has("x") || !params.has("y")) {
-            throw CommandFailure("invalid_params", "give text, or x and y")
+        // Coordinate tap: validate type and range before anything else.
+        val xValue = params.opt("x") as? Number
+            ?: throw CommandFailure("invalid_params", "give text, or numeric x and y")
+        val yValue = params.opt("y") as? Number
+            ?: throw CommandFailure("invalid_params", "give text, or numeric x and y")
+        val metrics = context.resources.displayMetrics
+        val x = xValue.toDouble()
+        val y = yValue.toDouble()
+        if (x.isNaN() || y.isNaN() || x < 0 || y < 0 ||
+            x >= metrics.widthPixels || y >= metrics.heightPixels
+        ) {
+            throw CommandFailure("invalid_params", "x/y out of screen range")
         }
-        val x = params.optInt("x")
-        val y = params.optInt("y")
-        // Guard coordinate taps too: inspect the smallest labelled element there.
-        val hit = collect(root)
-            .filter { node ->
-                val rect = Rect()
-                node.getBoundsInScreen(rect)
-                rect.contains(x, y) && labelOf(node).isNotBlank() && !node.isPassword
-            }
-            .minByOrNull { node ->
-                val rect = Rect()
-                node.getBoundsInScreen(rect)
-                rect.width().toLong() * rect.height()
-            }
-        val hitLabel = hit?.let { labelOf(it) }.orEmpty()
-        if (AppControlGuard.isDangerousLabel(hitLabel) && !confirm) {
-            AppControlLog.append(context, "ui.tap", pkg, "refused dangerous at $x,$y: ${hitLabel.take(40)}")
+        val xi = x.toInt()
+        val yi = y.toInt()
+        // Fail closed: inspect *every* visible element containing the point
+        // (ancestors included, since collect walks the whole tree) — labels
+        // and view ids. A dangerous one anywhere in the stack needs
+        // confirm, and a clickable element with no label at all also needs
+        // confirm because we cannot tell what it does.
+        val containing = collect(root).nodes.filter { node ->
+            boundsOf(node).contains(xi, yi)
+        }
+        val allLabels = containing.flatMap { guardLabelsOf(it) }
+        val unlabeledClickable = containing.any { node ->
+            node.isClickable && guardLabelsOf(node).isEmpty() &&
+                subtreeLabels(node).isEmpty()
+        }
+        if ((AppControlGuard.anyDangerous(allLabels) || unlabeledClickable) && !confirm) {
+            AppControlLog.append(context, "ui.tap", pkg, "refused dangerous at $xi,$yi")
             throw CommandFailure(
                 "confirmation_required",
-                "その座標の要素「${hitLabel.take(60)}」は取り返しのつかない操作の可能性があるから、" +
+                "その座標の要素は取り返しのつかない操作の可能性があるから、" +
                     "mkに確認してから confirm=true で頼んでね。",
             )
         }
-        val ok = gestureTap(service, x.toFloat(), y.toFloat())
-        AppControlLog.append(context, "ui.tap", pkg, "at $x,$y ${hitLabel.take(30)}")
-        return JSONObject().put("tapped", ok).put("x", x).put("y", y)
-            .put("label", hitLabel.take(80))
+        val ok = gestureTap(service, xi.toFloat(), yi.toFloat())
+        AppControlLog.append(context, "ui.tap", pkg, "tapped at $xi,$yi")
+        return JSONObject().put("tapped", ok).put("x", xi).put("y", yi)
     }
 
     // -- swipe / scroll -----------------------------------------------------
@@ -482,7 +694,7 @@ internal object AppControlCommands {
         params: JSONObject,
     ): JSONObject {
         val forward = params.optString("direction", "forward").lowercase() != "backward"
-        val scrollable = collect(root).firstOrNull { it.isScrollable }
+        val scrollable = collect(root).nodes.firstOrNull { it.isScrollable }
         val ok = if (scrollable != null) {
             scrollable.performAction(
                 if (forward) {
@@ -522,28 +734,57 @@ internal object AppControlCommands {
     ): JSONObject {
         val text = params.optString("text")
         if (text.isEmpty()) throw CommandFailure("invalid_params", "text is required")
+        val confirm = params.optBoolean("confirm", false)
         val targetQuery = params.optString("target").trim()
-        val nodes = collect(root)
+        val nodes = collect(root).nodes
+        // Only editable fields are ever chosen. The old fallback clicked a
+        // non-editable match (which could be a send/submit button) before
+        // typing; a non-editable match is now simply not_found.
         val field: AccessibilityNodeInfo = if (targetQuery.isNotEmpty()) {
             nodes.firstOrNull { node ->
-                node.isEditable && labelOf(node).contains(targetQuery, ignoreCase = true)
-            } ?: nodes.firstOrNull { node ->
-                labelOf(node).contains(targetQuery, ignoreCase = true)
-            }?.let { clickableAncestor(it) }
-                ?: throw CommandFailure("not_found", "「$targetQuery」に合う入力欄が見つからなかったよ")
+                node.isEditable && (
+                    labelOf(node).contains(targetQuery, ignoreCase = true) ||
+                        node.hintText?.toString()?.contains(targetQuery, ignoreCase = true) == true
+                    )
+            } ?: throw CommandFailure("not_found", "「$targetQuery」に合う入力欄が見つからなかったよ")
         } else {
-            root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+            root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)?.takeIf { it.isEditable }
                 ?: nodes.firstOrNull { it.isEditable && it.isFocused }
                 ?: nodes.firstOrNull { it.isEditable }
                 ?: throw CommandFailure("not_found", "入力欄が見つからなかったよ。先に入力欄をタップしてね")
         }
-        if (field.isPassword) {
-            AppControlLog.append(context, "ui.input", pkg, "refused password field")
-            throw CommandFailure("password_field", "パスワード欄には入力しないよ。mk自身で入れてね。")
+        if (!field.isEditable) {
+            throw CommandFailure("not_found", "入力欄が見つからなかったよ")
+        }
+        val sensitive = field.isPassword || AppControlGuard.isSensitiveField(
+            field.viewIdResourceName.orEmpty(),
+            listOf(
+                field.hintText?.toString().orEmpty(),
+                field.contentDescription?.toString().orEmpty(),
+                labelOf(field),
+            ).joinToString(" "),
+        )
+        if (sensitive) {
+            AppControlLog.append(context, "ui.input", pkg, "refused sensitive field")
+            throw CommandFailure("password_field", "パスワードや認証コード等の欄には入力しないよ。mk自身で入れてね。")
         }
         if (!field.isFocused) {
-            field.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
-            field.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+            // Focus only; never ACTION_CLICK a field we are about to type
+            // into (a click could submit). If focus fails and the field's
+            // own labels look dangerous, require confirm before clicking.
+            val focused = field.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+            if (!focused) {
+                val labels = subtreeLabels(field) + ancestorLabels(field)
+                if (AppControlGuard.anyDangerous(labels) && !confirm) {
+                    AppControlLog.append(context, "ui.input", pkg, "refused dangerous focus click")
+                    throw CommandFailure(
+                        "confirmation_required",
+                        "入力欄を押す操作が取り返しのつかない操作の可能性があるから、" +
+                            "mkに確認してから confirm=true で頼んでね。",
+                    )
+                }
+                field.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+            }
         }
         val args = Bundle().apply {
             putCharSequence(
@@ -552,7 +793,7 @@ internal object AppControlCommands {
             )
         }
         val ok = field.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
-        // Log only the length, never the typed content.
+        // Log only the length, never the typed content or field label.
         AppControlLog.append(context, "ui.input", pkg, "typed ${text.length} chars")
         return JSONObject()
             .put("typed", ok)

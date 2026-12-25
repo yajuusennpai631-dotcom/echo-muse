@@ -43,6 +43,7 @@ internal class FacePresenceWatcher(
         private set
 
     private val lock = Any()
+    private val generation = GenerationGuard()
     @Volatile private var failureCooldownUntilMs = 0L
 
     /** True when the front camera reports a usable face-detect mode. */
@@ -81,10 +82,21 @@ internal class FacePresenceWatcher(
         val activeArray = characteristics.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)
         val fpsRange = lowestFpsRange(characteristics)
 
+        val gen = generation.next()
         val handlerThread = HandlerThread("echomuse-face-watch").apply { start() }
         thread = handlerThread
         val handler = Handler(handlerThread.looper)
-        val imageReader = ImageReader.newInstance(PREVIEW_WIDTH, PREVIEW_HEIGHT, ImageFormat.YUV_420_888, 2)
+        val imageReader = try {
+            ImageReader.newInstance(PREVIEW_WIDTH, PREVIEW_HEIGHT, ImageFormat.YUV_420_888, 2)
+        } catch (e: Exception) {
+            // Reader creation can fail when the camera HAL is wedged; clean
+            // up the thread and cool down instead of leaking both.
+            Log.w(TAG, "face watch reader failed", e)
+            thread = null
+            handlerThread.quitSafely()
+            failureCooldownUntilMs = System.currentTimeMillis() + FAILURE_COOLDOWN_MS
+            return
+        }
         reader = imageReader
         // Frames are never read; acquire and close so the pipeline keeps flowing.
         imageReader.setOnImageAvailableListener({ r ->
@@ -99,21 +111,25 @@ internal class FacePresenceWatcher(
         try {
             manager.openCamera(cameraId, object : CameraDevice.StateCallback() {
                 override fun onOpened(camera: CameraDevice) {
-                    if (!watching) {
-                        camera.close()
-                        return
+                    synchronized(lock) {
+                        if (!watching || !generation.isCurrent(gen)) {
+                            camera.close()
+                            return
+                        }
+                        device = camera
                     }
-                    device = camera
                     @Suppress("DEPRECATION")
                     camera.createCaptureSession(
                         listOf(imageReader.surface),
                         object : CameraCaptureSession.StateCallback() {
                             override fun onConfigured(s: CameraCaptureSession) {
-                                if (!watching) {
-                                    s.close()
-                                    return
+                                synchronized(lock) {
+                                    if (!watching || !generation.isCurrent(gen)) {
+                                        s.close()
+                                        return
+                                    }
+                                    session = s
                                 }
-                                session = s
                                 val request = camera.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
                                     addTarget(imageReader.surface)
                                     set(CaptureRequest.STATISTICS_FACE_DETECT_MODE, faceMode)
@@ -122,7 +138,7 @@ internal class FacePresenceWatcher(
                                     }
                                 }
                                 try {
-                                    s.setRepeatingRequest(request.build(), captureCallback(activeArray), handler)
+                                    s.setRepeatingRequest(request.build(), captureCallback(activeArray, gen), handler)
                                 } catch (e: Exception) {
                                     Log.w(TAG, "face watch preview failed", e)
                                     stop()
@@ -131,7 +147,7 @@ internal class FacePresenceWatcher(
 
                             override fun onConfigureFailed(s: CameraCaptureSession) {
                                 s.close()
-                                failAndStop()
+                                if (generation.isCurrent(gen)) failAndStop()
                             }
                         },
                         handler,
@@ -140,12 +156,12 @@ internal class FacePresenceWatcher(
 
                 override fun onDisconnected(camera: CameraDevice) {
                     camera.close()
-                    failAndStop()
+                    if (generation.isCurrent(gen)) failAndStop()
                 }
 
                 override fun onError(camera: CameraDevice, error: Int) {
                     camera.close()
-                    failAndStop()
+                    if (generation.isCurrent(gen)) failAndStop()
                 }
             }, handler)
         } catch (e: SecurityException) {
@@ -169,6 +185,10 @@ internal class FacePresenceWatcher(
     }
 
     private fun stopLocked() {
+        // Invalidate every in-flight open/session callback first: a late
+        // onOpened from this generation must close its camera instead of
+        // adopting it after a restart.
+        generation.next()
         val wasWatching = watching
         watching = false
         try {
@@ -191,14 +211,14 @@ internal class FacePresenceWatcher(
         if (wasWatching) onWatchingChanged(false)
     }
 
-    private fun captureCallback(activeArray: android.graphics.Rect?) =
+    private fun captureCallback(activeArray: android.graphics.Rect?, gen: Long) =
         object : CameraCaptureSession.CaptureCallback() {
             override fun onCaptureCompleted(
                 session: CameraCaptureSession,
                 request: CaptureRequest,
                 result: TotalCaptureResult,
             ) {
-                if (!watching) return
+                if (!watching || !generation.isCurrent(gen)) return
                 val faces = result.get(CaptureResult.STATISTICS_FACES)
                 val now = System.currentTimeMillis()
                 val face = faces?.firstOrNull { it.bounds.width() > 0 && it.bounds.height() > 0 }

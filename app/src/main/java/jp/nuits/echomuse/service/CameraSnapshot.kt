@@ -383,6 +383,14 @@ internal class CameraSnapshotCapture(private val context: Context) {
         manager: CameraManager,
         cameraId: String,
         handler: Handler,
+    ): CameraDevice = withTimeoutOrNull(OPEN_TIMEOUT_MS) {
+        openCameraUnbounded(manager, cameraId, handler)
+    } ?: throw CommandFailure("camera_busy", "Camera did not open in time")
+
+    private suspend fun openCameraUnbounded(
+        manager: CameraManager,
+        cameraId: String,
+        handler: Handler,
     ): CameraDevice = suspendCancellableCoroutine { cont ->
         try {
             manager.openCamera(cameraId, object : CameraDevice.StateCallback() {
@@ -425,6 +433,14 @@ internal class CameraSnapshotCapture(private val context: Context) {
     }
 
     private suspend fun createSession(
+        device: CameraDevice,
+        reader: ImageReader,
+        handler: Handler,
+    ): CameraCaptureSession = withTimeoutOrNull(OPEN_TIMEOUT_MS) {
+        createSessionUnbounded(device, reader, handler)
+    } ?: throw CommandFailure("camera_busy", "Camera session did not start in time")
+
+    private suspend fun createSessionUnbounded(
         device: CameraDevice,
         reader: ImageReader,
         handler: Handler,
@@ -503,5 +519,6 @@ internal class CameraSnapshotCapture(private val context: Context) {
         const val AE_POLL_MS = 50L
         const val EXPOSURE_COMPENSATION_EV = 0.7
         const val CAPTURE_TIMEOUT_MS = 10_000L
+        const val OPEN_TIMEOUT_MS = 8_000L
     }
 }

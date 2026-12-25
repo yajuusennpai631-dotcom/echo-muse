@@ -15,9 +15,12 @@ import android.os.HandlerThread
 import android.util.DisplayMetrics
 import android.view.WindowManager
 import jp.nuits.muse.protocol.CommandFailure
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.ByteArrayOutputStream
+import java.security.SecureRandom
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
@@ -30,21 +33,68 @@ import kotlin.coroutines.resumeWithException
 internal object ScreenCapture {
     const val EXTRA_REQUEST = "jp.nuits.echomuse.EXTRA_SCREEN_CAPTURE"
     const val EXTRA_SPEECH = "jp.nuits.echomuse.EXTRA_SPEECH_RECOGNIZE"
+    const val EXTRA_NONCE = "jp.nuits.echomuse.EXTRA_INTERNAL_NONCE"
+
+    /** Consent is only honoured for this long after the dialog. */
+    const val CONSENT_TTL_MS = 60_000L
+    const val MAX_JPEG_BYTES = 1_600_000
+    const val MAX_LONG_EDGE = 1600
 
     @Volatile
     private var consentResultCode: Int = Activity.RESULT_CANCELED
     @Volatile
     private var consentData: Intent? = null
+    @Volatile
+    private var consentStoredAtMs: Long = 0L
+
+    // One-time internal nonces: MainActivity is exported (launcher/home),
+    // so its extras must not be triggerable by other apps. Only intents
+    // carrying a nonce minted here, in-process, are honoured, once.
+    private val pendingNonces = mutableSetOf<String>()
+    private val nonceLock = Any()
+    private val secureRandom = SecureRandom()
+
+    fun mintNonce(): String {
+        val bytes = ByteArray(16)
+        secureRandom.nextBytes(bytes)
+        val nonce = bytes.joinToString("") { "%02x".format(it) }
+        synchronized(nonceLock) {
+            // Bound the set; stale nonces from abandoned requests age out.
+            if (pendingNonces.size >= 8) pendingNonces.clear()
+            pendingNonces += nonce
+        }
+        return nonce
+    }
+
+    /** True (once) when [nonce] was minted by [mintNonce] in this process. */
+    fun consumeNonce(nonce: String?): Boolean {
+        if (nonce.isNullOrEmpty()) return false
+        return synchronized(nonceLock) { pendingNonces.remove(nonce) }
+    }
 
     /** Set by the runtime: called after the user answers the consent dialog. */
     @Volatile
     var onConsentResult: ((Boolean) -> Unit)? = null
 
-    fun hasConsent(): Boolean = consentData != null
+    fun hasConsent(nowMs: Long = System.currentTimeMillis()): Boolean {
+        if (consentData == null) return false
+        if (nowMs - consentStoredAtMs > CONSENT_TTL_MS) {
+            clearConsent()
+            return false
+        }
+        return true
+    }
+
+    fun clearConsent() {
+        consentData = null
+        consentResultCode = Activity.RESULT_CANCELED
+        consentStoredAtMs = 0L
+    }
 
     fun storeConsent(resultCode: Int, data: Intent?) {
         consentResultCode = resultCode
-        consentData = data
+        consentData = if (resultCode == Activity.RESULT_OK) data else null
+        consentStoredAtMs = System.currentTimeMillis()
         onConsentResult?.invoke(resultCode == Activity.RESULT_OK && data != null)
     }
 
@@ -54,14 +104,31 @@ internal object ScreenCapture {
         return manager.createScreenCaptureIntent()
     }
 
-    suspend fun captureJpeg(context: Context): ByteArray {
-        val data = consentData
-            ?: throw CommandFailure(
+    private val captureMutex = Mutex()
+
+    suspend fun captureJpeg(context: Context): ByteArray =
+        // Serialize captures: two overlapping projections fight over the
+        // single-use consent and the foreground-service type.
+        captureMutex.withLock { captureJpegLocked(context) }
+
+    private suspend fun captureJpegLocked(context: Context): ByteArray {
+        if (!hasConsent()) {
+            clearConsent()
+            throw CommandFailure(
                 "consent_required",
                 "Screen capture needs the user's consent on the device first",
             )
-        // Consent tokens are single-use on newer Android; drop after use.
-        consentData = null
+        }
+        val data = consentData
+        // Consent tokens are single-use on newer Android; drop after use,
+        // and also on every failure path below.
+        clearConsent()
+        if (data == null) {
+            throw CommandFailure(
+                "consent_required",
+                "Screen capture needs the user's consent on the device first",
+            )
+        }
         val manager = context.getSystemService(MediaProjectionManager::class.java)
             ?: throw CommandFailure("unavailable", "media projection unavailable")
         val projection: MediaProjection = try {
@@ -118,11 +185,10 @@ internal object ScreenCapture {
                         )
                         bitmap.copyPixelsFromBuffer(plane.buffer)
                         val cropped = Bitmap.createBitmap(bitmap, 0, 0, width, height)
-                        val out = ByteArrayOutputStream()
-                        cropped.compress(Bitmap.CompressFormat.JPEG, 80, out)
+                        val jpeg = compressBounded(cropped)
                         bitmap.recycle()
                         cropped.recycle()
-                        if (continuation.isActive) continuation.resume(out.toByteArray())
+                        if (continuation.isActive) continuation.resume(jpeg)
                     } catch (e: Exception) {
                         if (continuation.isActive) {
                             continuation.resumeWithException(
@@ -171,6 +237,45 @@ internal object ScreenCapture {
             } catch (_: Exception) {
             }
             thread.quitSafely()
+        }
+    }
+
+    /**
+     * Long-edge downscale plus stepped quality until the JPEG fits the
+     * attachment budget; a full-resolution screen at quality 80 can be
+     * several MB and get rejected downstream.
+     */
+    internal fun compressBounded(source: Bitmap): ByteArray {
+        var maxEdge = MAX_LONG_EDGE
+        while (true) {
+            val longest = maxOf(source.width, source.height)
+            val scaled = if (longest <= maxEdge) {
+                source
+            } else {
+                val scale = maxEdge.toFloat() / longest
+                Bitmap.createScaledBitmap(
+                    source,
+                    (source.width * scale).toInt().coerceAtLeast(1),
+                    (source.height * scale).toInt().coerceAtLeast(1),
+                    true,
+                )
+            }
+            for (quality in intArrayOf(80, 68, 56, 44, 34)) {
+                val out = ByteArrayOutputStream()
+                scaled.compress(Bitmap.CompressFormat.JPEG, quality, out)
+                val bytes = out.toByteArray()
+                if (bytes.size <= MAX_JPEG_BYTES) {
+                    if (scaled !== source) scaled.recycle()
+                    return bytes
+                }
+            }
+            if (scaled !== source) scaled.recycle()
+            if (maxEdge <= 640) {
+                val out = ByteArrayOutputStream()
+                source.compress(Bitmap.CompressFormat.JPEG, 30, out)
+                return out.toByteArray()
+            }
+            maxEdge = maxEdge * 3 / 4
         }
     }
 }

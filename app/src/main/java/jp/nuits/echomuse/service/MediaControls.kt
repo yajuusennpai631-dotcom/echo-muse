@@ -28,6 +28,22 @@ class MediaAccessService : NotificationListenerService() {
         val notification = sbn?.notification ?: return
         val packageName = sbn.packageName ?: return
         if (packageName == this.packageName) return
+        // Flood control: group summaries duplicate their children, ongoing
+        // notifications are status (music/download), and low-importance
+        // ones are noise. None of them reach the inbox/chat/TTS.
+        if (notification.flags and android.app.Notification.FLAG_GROUP_SUMMARY != 0) return
+        if (sbn.isOngoing) return
+        val importance = try {
+            val ranking = android.service.notification.NotificationListenerService.Ranking()
+            if (currentRanking?.getRanking(sbn.key, ranking) == true) {
+                ranking.importance
+            } else {
+                android.app.NotificationManager.IMPORTANCE_DEFAULT
+            }
+        } catch (_: Exception) {
+            android.app.NotificationManager.IMPORTANCE_DEFAULT
+        }
+        if (importance <= android.app.NotificationManager.IMPORTANCE_LOW) return
         val prefs = getSharedPreferences("echo_muse_features", Context.MODE_PRIVATE)
         val whitelist = prefs.getStringSet("notif_whitelist", emptySet()).orEmpty()
         if (packageName !in whitelist) return
