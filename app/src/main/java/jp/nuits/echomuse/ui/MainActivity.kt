@@ -503,6 +503,10 @@ class MainActivity : Activity() {
         super.onActivityResult(requestCode, resultCode, data)
         if (requestCode == REQ_SCREEN_CAPTURE) {
             ScreenCapture.storeConsent(resultCode, data)
+            // The consent flow brought Echo Muse to the front; step back
+            // so the capture shows the app the user was actually using
+            // (e.g. Discord), not this standby screen.
+            moveTaskToBack(true)
         }
     }
 

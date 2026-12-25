@@ -344,6 +344,19 @@ object EchoMuseRuntime {
     private var linkLoopJob: Job? = null
     private var linkStopDeferred: CompletableDeferred<Unit>? = null
     private val activeControlLink = AtomicReference<OwnedControlSession?>(null)
+
+    /**
+     * What to do once the user answers the screen-capture consent dialog:
+     * one still (`screen.capture`) or a frames burst (`screen.frames`).
+     * Latest command wins; cleared when the dialog is answered.
+     */
+    private sealed interface PendingScreenRequest {
+        object Single : PendingScreenRequest
+        data class Frames(val request: ScreenFrames.Request) : PendingScreenRequest
+    }
+
+    private val pendingScreenRequest =
+        AtomicReference<PendingScreenRequest>(PendingScreenRequest.Single)
     @Volatile
     private var activeLinkOwnerKey: String = ""
     @Volatile
@@ -462,18 +475,19 @@ A smart display / spare phone running Echo Muse with local Hey Muse wake-word de
 - Echo Muse can start realtime voice and video calls in side chats. The first text message creates the chat. Echo Muse then targets it by thread ID when starting a call. Users do not need to supply IDs. Never speak IDs.
 - When asked to use a side chat for calls, check `chat.list` for local names. For an existing name use `chat.switch`. To return to main, switch to Main. Use `chat.current` to distinguish the active call from the next one.
 - For a new side chat, ask for any missing local name and whether to use it for future calls. Explain that creation sends "$firstMsg" to the new chat and ask permission. If declined, stop. Only after explicit consent call `chat.create` with confirmed=true and select=true for a requested switch (select=false for creation only).
-- Example request "Use a side chat called Living Room from next time" means select Living Room for future calls. If missing, follow the creation steps above. Report success only from the result. Never retry a failed creation automatically.
-- Changing the destination keeps the live call in its original chat. Tell the user to end the call and say "Hey Muse" or tap to start the next one. The selection persists. History is not copied.
+- "Use a side chat called X from next time" means select X for future calls. Report success only from the result; never retry a failed creation automatically.
+- Changing destination keeps the live call in its original chat; tell the user to end the call and say "Hey Muse" for the next one. Selection persists; history is not copied.
 - Supports `echomuse.health` to inspect `sdk_version`, uptime, memory, and wake-word status.
-- Resident service: Hey Muse continues screen-off/after recents swipe if screen-off listening is on and battery optimization is off (see health). After reboot it restarts or posts a tap-to-reopen notice. Force-stop stops all until reopened.
+- Resident: Hey Muse continues screen-off/after recents swipe if screen-off listening is on and battery optimization is off. After reboot it restarts or posts a tap-to-reopen notice. Force-stop stops all until reopened.
 - `display.card` pins a short note; `display.dashboard` sets title + up to 6 lines (schedule/homework); `display.notice`/`display.notice.clear` manage expiring notice cards (priority 0-2, ttl_minutes, id).
 - `timer.set`/`alarm.set` (HH:mm)/`timer.list`/`timer.cancel` manage standby timers; they persist and ring on device.
 - Supports `sound.play` to play an MP3 file stored on this VM (up to 512 KiB and 30 seconds).
-- `camera.snapshot` takes one still photo and sends it as an image message to the selected chat. facing="front" (default) faces the user; facing="back" reads homework or a QR code held up to the device. Use it only when the user asks you to look through the camera or agrees to a photo; one photo per call, optional caption. First use may return permission_required while the user allows camera access on the device; the photo is then sent automatically, so do not repeat the command.
+- `camera.snapshot` takes one still photo and sends it as an image message to the selected chat. facing="front" (default) faces the user; facing="back" reads homework or a QR code held up to the device. Only when the user asks or agrees; one photo per call, optional caption. First use may return permission_required; after the user allows access the photo is sent automatically, so do not repeat.
 - Use `audio.set_volume` for media volume and `display.set_brightness` for system brightness. Both take an integer percent (0-100).
 - `media.play`/`media.pause`/`media.next`/`media.previous`/`media.now_playing` control the active player (cannot launch one).
-- Extra: `notifications.list` (whitelisted apps, auth codes filtered), `torch.set`, `gadget.vibrate`, `gadget.find`, `qr.scan` (back camera, text to chat), `app.launch`, `browser.open`, `dnd.set`, `tts.speak`, `clipboard.set`/`clipboard.get` (foreground only), `usb.list`, `nfc.status`, `speech.status`, `screen.capture` (consent dialog on device, then auto-sent; do not repeat).
+- Extra: `notifications.list` (whitelisted apps, auth codes filtered), `torch.set`, `gadget.vibrate`, `gadget.find`, `qr.scan` (back camera, text to chat), `app.launch`, `browser.open`, `dnd.set`, `tts.speak`, `clipboard.set`/`clipboard.get` (foreground only), `usb.list`, `nfc.status`, `speech.status`.
 - App control (only when asked, e.g. Discord): if `accessibility_enabled` in health is false, ask user to enable Echo Muse in accessibility settings. `ui.elements` (passwords masked, banking refused), `ui.tap`, `ui.input` (never sends), `ui.swipe`/`ui.scroll`/`ui.global`. Before Send/buy/delete/pay/allow/install, confirm exact text with user, then `ui.tap` confirm=true; refused otherwise. Logged (`ui.log`).
+- Seeing the screen: `ui.elements` is exact for text/coordinates, so operate from it. `screen.capture` (one still) and `screen.frames` (count 1-8, interval_ms 500-5000, one labelled contact sheet) show appearance/motion. Both need on-device consent every time, then auto-send; do not repeat. Banking apps refused when foreground is known.
 - On permission_required, explain the requested access and ask the user to allow it and return to Echo Muse. On permission_pending, wait for the user. Do not repeat the command or claim success. The device retries once on return and displays the result locally."""
 
     fun initialize(context: Context) {
@@ -514,10 +528,15 @@ A smart display / spare phone running Echo Muse with local Hey Muse wake-word de
         loadFeatureState()
         NotificationInbox.listener = { entry -> onInboxNotification(entry) }
         ScreenCapture.onConsentResult = { granted ->
+            val pending = pendingScreenRequest.getAndSet(PendingScreenRequest.Single)
             if (granted) {
                 scope.launch {
                     try {
-                        captureScreenAndSend()
+                        when (pending) {
+                            is PendingScreenRequest.Single -> captureScreenAndSend()
+                            is PendingScreenRequest.Frames ->
+                                captureFramesAndSend(pending.request)
+                        }
                     } catch (e: CancellationException) {
                         throw e
                     } catch (e: Exception) {
@@ -3637,6 +3656,21 @@ A smart display / spare phone running Echo Muse with local Hey Muse wake-word de
                     screenCaptureCommand(ownerKey)
                 }
             },
+            Command(
+                name = "screen.frames",
+                description = "Take a short burst of screen frames (count 1-8, default 5; interval_ms 500-5000, default 2000) and send them as one labelled contact-sheet image to the selected chat. Use it to see appearance and motion (images, layout, scrolling); ui.elements stays exact for text and tap coordinates. Android shows a consent dialog on the device first; after the user allows it the sheet is sent automatically, so do not repeat the command.",
+                // Declare the param schema: the SDK only forwards
+                // declared params (see CommandParams).
+                optional = ScreenFrames.parameters.optional,
+                timeoutMs = 120_000L,
+            ) { params ->
+                if (store?.matchesPairing(ownerKey) != true) {
+                    throw CommandFailure("unpaired", "unpaired")
+                }
+                dispatchDeviceCommandSuspend("screen.frames", params, ownerKey) {
+                    screenFramesCommand(params, ownerKey)
+                }
+            },
         ) + chatCommands(session, ownerKey) + MediaControls.descriptions.map { (name, description) ->
             // Declare the param schema: the SDK only forwards declared
             // params, so description-only registration delivered {}.
@@ -3883,12 +3917,34 @@ A smart display / spare phone running Echo Muse with local Hey Muse wake-word de
             .put("bytes", jpeg.size)
     }
 
-    /** Command entry: asks for consent on the device when needed. */
-    internal suspend fun screenCaptureCommand(ownerKey: String): JSONObject {
-        val ctx = appContext ?: throw CommandFailure("unavailable", "device unavailable")
-        if (ScreenCapture.hasConsent()) {
-            return captureScreenAndSend()
+    /**
+     * Foreground package when the accessibility service is running, else
+     * null. There is no other reliable way to know it without usage-stats
+     * access, so the banking guard below only fires when this is known;
+     * the consent dialog (and FLAG_SECURE black frames in banking apps)
+     * still applies either way.
+     */
+    private fun foregroundPackage(): String? =
+        GomaAccessibilityService.instance?.rootInActiveWindow?.packageName?.toString()
+
+    private fun isBlockedForeground(): Boolean {
+        val pkg = foregroundPackage().orEmpty()
+        return pkg.isNotEmpty() && AppControlGuard.isBlockedPackage(pkg)
+    }
+
+    private fun throwIfBlockedForeground() {
+        if (isBlockedForeground()) {
+            throw CommandFailure(
+                "blocked_app",
+                "銀行・決済系アプリが前面にあるため画面を撮らないよ。",
+            )
         }
+    }
+
+    /** Open the consent dialog; [pending] runs when the user allows it. */
+    private fun requestScreenConsent(pending: PendingScreenRequest) {
+        val ctx = appContext ?: throw CommandFailure("unavailable", "device unavailable")
+        pendingScreenRequest.set(pending)
         val intent = Intent(ctx, MainActivity::class.java)
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
             .putExtra(ScreenCapture.EXTRA_REQUEST, true)
@@ -3896,14 +3952,125 @@ A smart display / spare phone running Echo Muse with local Hey Muse wake-word de
         try {
             ctx.startActivity(intent)
         } catch (e: Exception) {
+            pendingScreenRequest.set(PendingScreenRequest.Single)
             throw CommandFailure("failed", "could not open the consent dialog: ${e.message}")
         }
+    }
+
+    /** Command entry: asks for consent on the device when needed. */
+    internal suspend fun screenCaptureCommand(ownerKey: String): JSONObject {
+        if (ScreenCapture.hasConsent()) {
+            return captureScreenAndSend()
+        }
+        requestScreenConsent(PendingScreenRequest.Single)
         return JSONObject()
             .put("consent_requested", true)
             .put(
                 "note",
                 "A consent dialog is shown on the device. After the user allows it, " +
                     "the capture is sent to the chat automatically; do not repeat the command.",
+            )
+    }
+
+    /** Frames burst after consent; sends one contact sheet to the chat. */
+    internal suspend fun captureFramesAndSend(request: ScreenFrames.Request): JSONObject {
+        val owned = activeControlLink.get()
+            ?.takeIf { it.session.isReadyAndOpen }
+            ?: throw CommandFailure("disconnected", "Connect to Muse and try again.")
+        val chats = chatsFor(owned.ownerKey, owned.session)
+        val ctx = appContext ?: throw CommandFailure("unavailable", "device unavailable")
+        throwIfBlockedForeground()
+        showNoticeCard(
+            "screen-frames",
+            "画面コマ撮影中",
+            "${request.count}枚を${request.intervalMs / 1000.0}秒おきに撮るよ",
+        )
+        setCameraStatus("● 画面コマ撮影中 (0/${request.count})")
+        val result = try {
+            EchoMuseService.promoteForMediaProjection()
+            try {
+                ScreenCapture.captureFramesSheet(
+                    ctx,
+                    request,
+                    onProgress = { taken, total ->
+                        setCameraStatus("● 画面コマ撮影中 ($taken/$total)")
+                    },
+                    shouldStop = { isBlockedForeground() },
+                )
+            } finally {
+                EchoMuseService.demoteFromMediaProjection()
+            }
+        } catch (e: Exception) {
+            setCameraStatus("")
+            throw e
+        }
+        setCameraStatus("画面コマを送信中…")
+        if (store?.matchesPairing(owned.ownerKey) != true) {
+            setCameraStatus("")
+            throw CommandFailure("unpaired", "unpaired")
+        }
+        val seconds = request.intervalMs / 1000.0
+        val message = request.caption
+            ?: "端末画面の連続コマ（${result.framesTaken}枚、${seconds}秒おき）だよ。"
+        val receipt = try {
+            owned.session.sendImage(
+                imageBytes = result.jpeg,
+                mimeType = "image/jpeg",
+                sessionId = chats.threadId,
+                message = message,
+                filename = "echo-muse-screen-frames.jpg",
+            )
+        } catch (e: CancellationException) {
+            setCameraStatus("")
+            throw e
+        } catch (e: Exception) {
+            setCameraStatus("")
+            throw CommandFailure("send_failed", "Could not send the frames: ${e.message}")
+        }
+        setCameraStatus("画面コマを送ったよ", clearAfterMs = 2_500L)
+        showNoticeCard(
+            "screen-frames",
+            "画面コマ",
+            if (result.partial) {
+                "${result.framesTaken}/${result.requested}枚だけ撮れたので、その分をチャットへ送ったよ"
+            } else {
+                "チャットへ送ったよ"
+            },
+        )
+        return JSONObject()
+            .put("sent", true)
+            .put("frames", result.framesTaken)
+            .put("requested", result.requested)
+            .put("interval_ms", request.intervalMs)
+            .put("partial", result.partial)
+            .put("stopped_for_blocked_app", result.stoppedForBlockedApp)
+            .put("chat", chats.selected)
+            .put("message_id", receipt.messageId)
+            .put("bytes", result.jpeg.size)
+    }
+
+    /** Command entry: asks for consent on the device when needed. */
+    internal suspend fun screenFramesCommand(
+        params: JSONObject,
+        ownerKey: String,
+    ): JSONObject {
+        val request = ScreenFrames.parse(params)
+        // Refuse before bothering the user with a consent dialog when a
+        // banking/payment app is known to be in front.
+        throwIfBlockedForeground()
+        if (ScreenCapture.hasConsent()) {
+            return captureFramesAndSend(request)
+        }
+        requestScreenConsent(PendingScreenRequest.Frames(request))
+        return JSONObject()
+            .put("consent_requested", true)
+            .put("count", request.count)
+            .put("interval_ms", request.intervalMs)
+            .put(
+                "note",
+                "A consent dialog is shown on the device. After the user allows it, " +
+                    "the frames are taken and the contact sheet is sent to the chat " +
+                    "automatically; do not repeat the command.",
             )
     }
 

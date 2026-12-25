@@ -60,6 +60,7 @@ class DeviceControlsTest {
         assertTrue(guide.contains("alarm.set"))
         assertTrue(guide.contains("qr.scan"))
         assertTrue(guide.contains("screen.capture"))
+        assertTrue(guide.contains("screen.frames"))
         assertTrue(guide.contains("torch.set"))
         assertTrue(guide.contains("ui.elements"))
         assertTrue(guide.contains("confirm=true"))
@@ -86,7 +87,7 @@ class DeviceControlsTest {
                 "media.next",
                 "media.previous",
                 "media.now_playing",
-                "qr.scan", "screen.capture",
+                "qr.scan", "screen.capture", "screen.frames",
                 "notifications.list", "torch.set", "gadget.vibrate", "gadget.find",
                 "app.launch", "browser.open", "dnd.set", "tts.speak",
                 "clipboard.set", "clipboard.get", "usb.list", "nfc.status",
