@@ -52,6 +52,12 @@ class DeviceControlsTest {
         assertTrue(guide.contains("echomuse.health"))
         assertTrue(guide.contains("sdk_version"))
         assertTrue(guide.contains("sound.play"))
+        assertTrue(guide.contains("camera.snapshot"))
+        assertTrue(guide.contains("facing"))
+        assertTrue(guide.contains("display.dashboard"))
+        assertTrue(guide.contains("display.notice"))
+        assertTrue(guide.contains("timer.set"))
+        assertTrue(guide.contains("alarm.set"))
 
         val names = dummyCommands().map { it.name }.toSet()
         assertEquals(
@@ -60,6 +66,14 @@ class DeviceControlsTest {
                 "sound.play",
                 "echomuse.health",
                 "display.card",
+                "display.dashboard",
+                "display.notice",
+                "display.notice.clear",
+                "timer.set",
+                "alarm.set",
+                "timer.list",
+                "timer.cancel",
+                "camera.snapshot",
                 "audio.set_volume",
                 "display.set_brightness",
                 "media.play",

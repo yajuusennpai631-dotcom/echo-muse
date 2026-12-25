@@ -6,6 +6,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import kotlinx.coroutines.runBlocking
 import org.junit.Test
 
 class CommandPermissionsTest {
@@ -80,5 +81,33 @@ class CommandPermissionsTest {
         val failed = flow.takeOnReturn()!!.retry(9) { _, _, _ -> throw SecurityException() }
         assertTrue(failed.contains("Could not complete"))
         assertEquals(5, opened)
+    }
+
+    @Test fun cameraRequestKeepsCaptionAndRetriesSuspend() {
+        var opened = 0
+        flow.openSettings = { command ->
+            opened++
+            assertTrue(command.camera)
+            true
+        }
+        val result = flow.request(
+            "camera.snapshot",
+            JSONObject().put("caption", "look at this"),
+            "owner",
+            100,
+        )
+        assertEquals(CommandPermissions.REQUIRED, result.code)
+        assertTrue(result.message.contains("Camera permission"))
+        val message = runBlocking {
+            flow.takeOnReturn()!!.retrySuspend(101) { name, params, owner ->
+                assertEquals("camera.snapshot", name)
+                assertEquals("owner", owner)
+                assertEquals("look at this", params.getString("caption"))
+                JSONObject().put("sent", true)
+            }
+        }
+        assertTrue(message.contains("Photo"))
+        assertEquals(1, opened)
+        assertNull(flow.takeOnReturn())
     }
 }

@@ -12,8 +12,8 @@ android {
         applicationId = "jp.nuits.echomuse"
         minSdk = 30
         targetSdk = 34
-        versionCode = 1
-        versionName = "0.1.0"
+        versionCode = 6
+        versionName = "0.1.5-all"
         buildConfigField("String", "MUSE_GADGET_SDK_VERSION", "\"$museGadgetSdkVersion\"")
     }
 
@@ -24,6 +24,15 @@ android {
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
+    }
+
+    signingConfigs {
+        getByName("debug") {
+            // Keep the debug key next to the build output so future debug
+            // APKs can overwrite installs instead of forcing a re-pair.
+            val keystore = file("../../debug.keystore")
+            if (keystore.exists()) storeFile = keystore
+        }
     }
 
     buildTypes {

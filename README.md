@@ -6,6 +6,19 @@ Echo Muse is an Android smart display app that runs Meta's [muse-gadget-sdk](htt
 
 This project is about the joy of building something yourself and making it your own, so no prebuilt APKs are distributed. Once you have built the app from source on your own computer and installed it, you can use the prompts in the [Dev Notes](https://echo-muse.dev/en/notes) or your own customizations to add features by installing over the existing app with the same signing key, without losing your pairing data.
 
+## About this fork (mk / ごま)
+
+This fork adapts Echo Muse for a spare Android phone used as a dedicated Muse terminal:
+
+- Portrait phone layout for standby, call, settings, and setup screens
+- Selectable standby backgrounds (auto by time of day, room, night sky, sakura, lake) and an avatar that walks around the standby screen
+- `camera.snapshot` device command: take one still photo (front or back camera) and send it to the selected chat; capture only happens when the user asks
+- Standby dashboard with battery level, plus `display.dashboard` and `display.notice` cards for schedules and notices
+- Optional face-presence reaction on the standby screen (on-device detection only; no images are saved or sent)
+- `timer.set` / `alarm.set` / `timer.list` / `timer.cancel` device commands with a standby countdown
+- Ambient-light auto dimming for the standby screen
+- Call playback at the device-native sample rate with slightly reduced gain to avoid speaker distortion
+
 ## Repository layout
 
 This repository is for developing the Android app. The website (echo-muse.dev) and the Dev Notes articles are managed in a separate repository.

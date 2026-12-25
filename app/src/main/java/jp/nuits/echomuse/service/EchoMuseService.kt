@@ -9,7 +9,14 @@ import android.app.Service
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
+import android.hardware.Sensor
+import android.hardware.SensorEvent
+import android.hardware.SensorEventListener
+import android.hardware.SensorManager
+import android.media.ToneGenerator
+import android.os.BatteryManager
 import android.content.res.Configuration
 import android.media.AudioManager
 import android.media.AudioRecord
@@ -50,6 +57,8 @@ import kotlinx.coroutines.withContext
 import jp.nuits.echomuse.BuildConfig
 import jp.nuits.echomuse.R
 import jp.nuits.echomuse.audio.AndroidMic24kCapture
+import jp.nuits.echomuse.audio.AttenuatingPcmSink
+import jp.nuits.echomuse.audio.CallAudio
 import jp.nuits.echomuse.audio.EarconPlayer
 import jp.nuits.echomuse.ui.MainActivity
 import jp.nuits.muse.audio.AndroidPcm24kTrack
@@ -81,6 +90,7 @@ import jp.nuits.muse.protocol.VoiceCallEvent
 import jp.nuits.muse.protocol.VoicePcmSource
 import jp.nuits.muse.protocol.isEndCallAcknowledged
 import jp.nuits.muse.protocol.sendChat
+import jp.nuits.muse.protocol.sendImage
 import jp.nuits.muse.rtc.RealtimeVideoCall
 import jp.nuits.muse.rtc.VideoCallEvent
 import jp.nuits.muse.video.AndroidH264SurfaceDecoder
@@ -96,6 +106,8 @@ import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
+import java.time.LocalDateTime
+import java.time.ZoneId
 
 enum class ScreenStage {
     SETUP,
@@ -149,6 +161,20 @@ data class EchoMuseUiState(
     val transcriptText: String = "",
     val hangupSeconds: Int = 0,
     val pinnedNotice: String = "",
+    val cameraStatusText: String = "",
+    val dashboard: DashboardState = DashboardState(),
+    val notices: List<NoticeState> = emptyList(),
+    val timers: List<TimerEntry> = emptyList(),
+    val batteryPercent: Int = -1,
+    val batteryCharging: Boolean = false,
+    val faceReactionEnabled: Boolean = false,
+    val autoBrightnessEnabled: Boolean = true,
+    val reducedMotionEnabled: Boolean = false,
+    val ambientLux: Float = -1f,
+    val autoBrightnessFraction: Float = -1f,
+    val cameraWatching: Boolean = false,
+    val faceWaveTick: Long = 0L,
+    val timerAlertText: String = "",
     val nightDimEnabled: Boolean = false,
     val videoCallEnabled: Boolean = false,
     val avatarAssets: AvatarAssets = AvatarAssets(),
@@ -291,6 +317,11 @@ object EchoMuseRuntime {
     @Volatile
     private var avatarSyncOwnerKey: String = ""
     private var tokenRotateJob: Job? = null
+    private var featureLoopJob: Job? = null
+    private var lightListener: SensorEventListener? = null
+    private var faceWatcher: FacePresenceWatcher? = null
+    private var smoothedBrightness: Float? = null
+    @Volatile private var timerAlertUntilMs: Long = 0L
     private var audioLoopJob: Job? = null
 
     private val callLock = Any()
@@ -336,6 +367,7 @@ object EchoMuseRuntime {
         val createdAtElapsedMs: Long,
     )
 
+    private const val FEATURE_PREFS = "echo_muse_features"
     private const val VM_CACHE_MAX_AGE_MS = 25 * 60_000L
     private const val PREWARM_MAX_AGE_MS = 25 * 60_000L
     private const val POST_HANGUP_GUARD_MS = 1_000L
@@ -395,7 +427,11 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
 - Changing the destination keeps the live call in its original chat. Tell the user to end the call and say "Hey Muse" or tap to start the next one. The selection persists. History is not copied.
 - Supports `echomuse.health` to inspect `sdk_version`, uptime, memory, and wake-word status.
 - Supports `display.card` to pin or clear a short reminder or status note on the ambient clock screen.
+- `display.dashboard` sets the standby dashboard: optional title plus lines (newline-separated, up to 6). Use it for today's schedule, homework and reminders; empty title and lines clears it. Battery level is always shown by the device itself.
+- `display.notice` shows a prominent standby notice card (title, optional body, priority 0=low/1=normal/2=high, ttl_minutes, optional id to replace). It disappears at expiry; `display.notice.clear` removes one by id, or all when id is omitted.
+- `timer.set` (minutes and/or seconds, optional label/id), `alarm.set` (time "HH:mm", optional label/id), `timer.list`, and `timer.cancel` (id or label; omitted cancels all) manage timers shown on standby. They persist across restarts and ring on the device.
 - Supports `sound.play` to play an MP3 file stored on this VM (up to 512 KiB and 30 seconds).
+- `camera.snapshot` takes one still photo and sends it as an image message to the selected chat. facing="front" (default) faces the user; facing="back" reads homework or a QR code held up to the device. Use it only when the user asks you to look through the camera or agrees to a photo; one photo per call, optional caption. First use may return permission_required while the user allows camera access on the device; the photo is then sent automatically, so do not repeat the command.
 - Use `audio.set_volume` for media volume and `display.set_brightness` for system brightness. Both take an integer percent (0-100).
 - Use `media.play`, `media.pause`, `media.next`, `media.previous`, and `media.now_playing` for the active Android media player. Use pause for stop requests. These commands cannot launch a player.
 - On permission_required, explain the requested access and ask the user to allow it and return to Echo Muse. On permission_pending, wait for the user. Do not repeat the command or claim success. The device retries once on return and displays the result locally."""
@@ -410,8 +446,10 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                 store = GadgetStateStore(dir)
             }
         }
+        loadFeatureState()
         refreshStateFromDisk()
         ensureBackgroundLoops()
+        ensureFeatureLoop()
     }
 
     internal fun onConfigurationChanged() = refreshStateFromDisk()
@@ -589,6 +627,214 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
 
     fun toggleNightDim() {
         _state.update { it.copy(nightDimEnabled = !it.nightDimEnabled) }
+    }
+
+    fun setFaceReactionEnabled(enabled: Boolean) {
+        _state.update { it.copy(faceReactionEnabled = enabled) }
+        persistFeatures()
+        if (!enabled) faceWatcher?.stop()
+    }
+
+    fun setAutoBrightnessEnabled(enabled: Boolean) {
+        _state.update { it.copy(autoBrightnessEnabled = enabled) }
+        persistFeatures()
+        if (!enabled) unregisterLightSensor()
+    }
+
+    fun setReducedMotionEnabled(enabled: Boolean) {
+        _state.update { it.copy(reducedMotionEnabled = enabled) }
+        persistFeatures()
+    }
+
+    // --- Standby features: dashboard, notices, timers, battery, light, face ---
+
+    private fun featurePrefs() =
+        appContext?.getSharedPreferences(FEATURE_PREFS, Context.MODE_PRIVATE)
+
+    private fun loadFeatureState() {
+        val prefs = featurePrefs() ?: return
+        val dashboard = try {
+            DashboardState.fromJson(prefs.getString("dashboard", null)?.let { JSONObject(it) })
+        } catch (_: Exception) {
+            DashboardState()
+        }
+        val notices = try {
+            prefs.getString("notices", null)?.let { JSONArray(it).toNoticeList() }.orEmpty()
+        } catch (_: Exception) {
+            emptyList()
+        }
+        val timers = try {
+            prefs.getString("timers", null)?.let { JSONArray(it).toTimerList() }.orEmpty()
+        } catch (_: Exception) {
+            emptyList()
+        }
+        _state.update {
+            it.copy(
+                dashboard = dashboard,
+                notices = NoticeMath.prune(notices, System.currentTimeMillis()),
+                timers = timers.sortedBy { t -> t.triggerAtMs },
+                faceReactionEnabled = prefs.getBoolean("face_reaction", false),
+                autoBrightnessEnabled = prefs.getBoolean("auto_brightness", true),
+                reducedMotionEnabled = prefs.getBoolean("reduced_motion", false),
+            )
+        }
+    }
+
+    private fun persistFeatures() {
+        val prefs = featurePrefs() ?: return
+        val st = _state.value
+        try {
+            prefs.edit()
+                .putString("dashboard", st.dashboard.toJson().toString())
+                .putString("notices", JSONArray(st.notices.map { it.toJson() }).toString())
+                .putString("timers", JSONArray(st.timers.map { it.toJson() }).toString())
+                .putBoolean("face_reaction", st.faceReactionEnabled)
+                .putBoolean("auto_brightness", st.autoBrightnessEnabled)
+                .putBoolean("reduced_motion", st.reducedMotionEnabled)
+                .apply()
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun ensureFeatureLoop() {
+        if (featureLoopJob?.isActive == true) return
+        featureLoopJob = scope.launch {
+            while (isActive) {
+                try {
+                    featureTick()
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Log.w(TAG, "feature tick failed", e)
+                }
+                delay(1_000L)
+            }
+        }
+    }
+
+    private fun featureTick() {
+        val ctx = appContext ?: return
+        val now = System.currentTimeMillis()
+        // Battery for the standby dashboard.
+        try {
+            val battery = ctx.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+            if (battery != null) {
+                val level = battery.getIntExtra(BatteryManager.EXTRA_LEVEL, -1)
+                val scale = battery.getIntExtra(BatteryManager.EXTRA_SCALE, -1)
+                val status = battery.getIntExtra(BatteryManager.EXTRA_STATUS, -1)
+                val percent = if (level >= 0 && scale > 0) level * 100 / scale else -1
+                val charging = status == BatteryManager.BATTERY_STATUS_CHARGING ||
+                    status == BatteryManager.BATTERY_STATUS_FULL
+                _state.update {
+                    if (it.batteryPercent == percent && it.batteryCharging == charging) it
+                    else it.copy(batteryPercent = percent, batteryCharging = charging)
+                }
+            }
+        } catch (_: Exception) {
+        }
+        // Expire notices and fire due timers/alarms.
+        val st = _state.value
+        val pruned = NoticeMath.prune(st.notices, now)
+        if (pruned.size != st.notices.size) {
+            _state.update { it.copy(notices = pruned) }
+            persistFeatures()
+        }
+        val due = st.timers.filter { it.isDue(now) }
+        if (due.isNotEmpty()) {
+            _state.update { current ->
+                current.copy(
+                    timers = current.timers.filter { t -> due.none { it.id == t.id } },
+                    timerAlertText = due.joinToString(" / ") { it.label.ifEmpty { "Timer" } },
+                )
+            }
+            timerAlertUntilMs = now + 60_000L
+            persistFeatures()
+            scope.launch { ringTimerAlert() }
+        } else if (st.timerAlertText.isNotEmpty() && now >= timerAlertUntilMs) {
+            _state.update { it.copy(timerAlertText = "") }
+        }
+        // Ambient-light sensor follows its setting.
+        if (st.autoBrightnessEnabled && lightListener == null) registerLightSensor(ctx)
+        if (!st.autoBrightnessEnabled && lightListener != null) unregisterLightSensor()
+        // Face watch only on standby, only when enabled, never during a call
+        // or while a snapshot is using the camera.
+        val shouldWatch = st.faceReactionEnabled &&
+            st.effectiveStage == ScreenStage.STANDBY &&
+            st.isPaired &&
+            !cameraMutex.isLocked &&
+            ctx.checkSelfPermission(android.Manifest.permission.CAMERA) ==
+            PackageManager.PERMISSION_GRANTED
+        if (shouldWatch) {
+            if (faceWatcher == null) {
+                faceWatcher = FacePresenceWatcher(
+                    ctx,
+                    onWave = { _state.update { it.copy(faceWaveTick = it.faceWaveTick + 1) } },
+                    onWatchingChanged = { watching ->
+                        _state.update { it.copy(cameraWatching = watching) }
+                    },
+                )
+            }
+            faceWatcher?.start()
+        } else {
+            faceWatcher?.stop()
+        }
+    }
+
+    private suspend fun ringTimerAlert() {
+        var tone: ToneGenerator? = null
+        try {
+            tone = ToneGenerator(AudioManager.STREAM_ALARM, 80)
+            repeat(3) {
+                tone.startTone(ToneGenerator.TONE_PROP_BEEP, 400)
+                delay(650L)
+            }
+        } catch (_: Exception) {
+        } finally {
+            try {
+                tone?.release()
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    private fun registerLightSensor(ctx: Context) {
+        val manager = ctx.getSystemService(SensorManager::class.java) ?: return
+        val sensor = manager.getDefaultSensor(Sensor.TYPE_LIGHT) ?: return
+        val listener = object : SensorEventListener {
+            override fun onSensorChanged(event: SensorEvent) {
+                val lux = event.values.firstOrNull() ?: return
+                val fraction = AmbientLightMath.smooth(
+                    smoothedBrightness,
+                    AmbientLightMath.brightnessFraction(lux),
+                )
+                smoothedBrightness = fraction
+                _state.update {
+                    if (kotlin.math.abs(it.autoBrightnessFraction - fraction) < 0.01f &&
+                        kotlin.math.abs(it.ambientLux - lux) < 1f
+                    ) {
+                        it
+                    } else {
+                        it.copy(ambientLux = lux, autoBrightnessFraction = fraction)
+                    }
+                }
+            }
+
+            override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) = Unit
+        }
+        if (manager.registerListener(listener, sensor, SensorManager.SENSOR_DELAY_NORMAL)) {
+            lightListener = listener
+        }
+    }
+
+    private fun unregisterLightSensor() {
+        val listener = lightListener ?: return
+        lightListener = null
+        smoothedBrightness = null
+        try {
+            appContext?.getSystemService(SensorManager::class.java)?.unregisterListener(listener)
+        } catch (_: Exception) {
+        }
+        _state.update { it.copy(ambientLux = -1f, autoBrightnessFraction = -1f) }
     }
 
     fun startBlePairing(timeoutSec: Int = 600, force: Boolean = false) {
@@ -1112,7 +1358,11 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                 }
 
                 if (!isCallGenActive(callGen)) return@launch
-                val createdTrack = AndroidPcm24kTrack()
+                val nativeRate = appContext?.getSystemService(AudioManager::class.java)
+                    ?.getProperty(AudioManager.PROPERTY_OUTPUT_SAMPLE_RATE)?.toIntOrNull()
+                val deviceRate = CallAudio.deviceRateForNative(nativeRate)
+                Log.i(TAG, "Call audio track rate=$deviceRate (native=$nativeRate)")
+                val createdTrack = AndroidPcm24kTrack(deviceRate)
                 synchronized(callLock) {
                     if (!isCallGenActive(callGen)) {
                         createdTrack.close()
@@ -1291,7 +1541,7 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                             currentVideoCall = vcall
                         }
                         val reason = try {
-                            vcall.run(pcmSource, track!!)
+                            vcall.run(pcmSource, AttenuatingPcmSink(track!!))
                         } finally {
                             admissionSent = vcall.admissionSent
                         }
@@ -1303,7 +1553,7 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                             currentVoiceCall = vcall
                         }
                         val reason = try {
-                            vcall.run(pcmSource, track!!)
+                            vcall.run(pcmSource, AttenuatingPcmSink(track!!))
                         } finally {
                             admissionSent = vcall.admissionSent
                         }
@@ -2333,6 +2583,90 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                 ),
             ) { params -> invokeGuarded("display.card", params) },
             Command(
+                name = "camera.snapshot",
+                description = "Take one still photo with the device camera and send it " +
+                    "as an image message to the currently selected Echo Muse chat. facing=front (default) " +
+                    "faces the user; facing=back reads homework or a QR code held up to the device. Use only " +
+                    "when the user asks to see through the device camera or agrees to a photo. One photo per call.",
+                optional = mapOf(
+                    "caption" to Parameter(JsonType.STRING, "Optional caption sent with the photo."),
+                    "facing" to Parameter(JsonType.STRING, "\"front\" (default) or \"back\"."),
+                ),
+                timeoutMs = 60_000L,
+            ) { params ->
+                if (store?.matchesPairing(ownerKey) != true) {
+                    throw CommandFailure("unpaired", "unpaired")
+                }
+                dispatchDeviceCommandSuspend("camera.snapshot", params, ownerKey) {
+                    cameraSnapshot(session, ownerKey, params.optString("caption"), params.optString("facing"))
+                }
+            },
+            Command(
+                name = "display.dashboard",
+                description = "Set the standby dashboard card: optional title and up to 6 lines " +
+                    "(newline-separated) for today's schedule, homework and reminders. " +
+                    "Empty title and lines clears it. Battery is shown by the device itself.",
+                optional = mapOf(
+                    "title" to Parameter(JsonType.STRING, "Dashboard heading, up to 40 characters."),
+                    "lines" to Parameter(JsonType.STRING, "Up to 6 lines separated by newlines."),
+                ),
+            ) { params -> invokeGuarded("display.dashboard", params) },
+            Command(
+                name = "display.notice",
+                description = "Show a prominent notice card on the standby screen until it expires. " +
+                    "priority 0=low, 1=normal, 2=high. Reusing an id replaces that notice.",
+                required = mapOf(
+                    "title" to Parameter(JsonType.STRING, "Notice heading."),
+                ),
+                optional = mapOf(
+                    "body" to Parameter(JsonType.STRING, "Notice detail text."),
+                    "priority" to Parameter(JsonType.INTEGER, "0, 1 or 2. Default 1."),
+                    "ttl_minutes" to Parameter(JsonType.INTEGER, "Minutes until it disappears. Default 60."),
+                    "id" to Parameter(JsonType.STRING, "Optional stable id for replacing or clearing."),
+                ),
+            ) { params -> invokeGuarded("display.notice", params) },
+            Command(
+                name = "display.notice.clear",
+                description = "Clear one standby notice by id, or all notices when id is omitted.",
+                optional = mapOf(
+                    "id" to Parameter(JsonType.STRING, "Notice id to clear."),
+                ),
+            ) { params -> invokeGuarded("display.notice.clear", params) },
+            Command(
+                name = "timer.set",
+                description = "Set a countdown timer shown on the standby screen; it rings on the device. " +
+                    "Give minutes and/or seconds.",
+                optional = mapOf(
+                    "minutes" to Parameter(JsonType.INTEGER, "Minutes from now."),
+                    "seconds" to Parameter(JsonType.INTEGER, "Extra seconds from now."),
+                    "label" to Parameter(JsonType.STRING, "What the timer is for."),
+                    "id" to Parameter(JsonType.STRING, "Optional stable id for replacing or cancelling."),
+                ),
+            ) { params -> invokeGuarded("timer.set", params) },
+            Command(
+                name = "alarm.set",
+                description = "Set an alarm for the next local HH:mm, shown on standby; it rings on the device.",
+                required = mapOf(
+                    "time" to Parameter(JsonType.STRING, "Local time as HH:mm (24-hour)."),
+                ),
+                optional = mapOf(
+                    "label" to Parameter(JsonType.STRING, "What the alarm is for."),
+                    "id" to Parameter(JsonType.STRING, "Optional stable id for replacing or cancelling."),
+                ),
+            ) { params -> invokeGuarded("alarm.set", params) },
+            Command(
+                name = "timer.list",
+                description = "List timers and alarms with their remaining time.",
+            ) { params -> invokeGuarded("timer.list", params) },
+            Command(
+                name = "timer.cancel",
+                description = "Cancel a timer or alarm by id or label; omitted cancels all.",
+                optional = mapOf(
+                    "id" to Parameter(JsonType.STRING, "Timer id to cancel."),
+                    "label" to Parameter(JsonType.STRING, "Timer label to cancel."),
+                ),
+            ) { params -> invokeGuarded("timer.cancel", params) },
+            Command(
                 name = "audio.set_volume",
                 description = "Set media volume to the nearest supported step. Zero mutes playback.",
                 required = percentParam,
@@ -2347,12 +2681,22 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
         }
     }
 
-    internal suspend fun dispatchDeviceCommand(name: String, params: JSONObject, ownerKey: String): JSONObject {
+    internal suspend fun dispatchDeviceCommand(name: String, params: JSONObject, ownerKey: String): JSONObject =
+        dispatchDeviceCommandSuspend(name, params, ownerKey) {
+            executeDeviceCommand(name, params, ownerKey)
+        }
+
+    internal suspend fun dispatchDeviceCommandSuspend(
+        name: String,
+        params: JSONObject,
+        ownerKey: String,
+        execute: suspend () -> JSONObject,
+    ): JSONObject {
         if (commandPermissions.isPending(name, ownerKey, SystemClock.elapsedRealtime())) {
             throw CommandPermissions.pendingError()
         }
         return try {
-            executeDeviceCommand(name, params, ownerKey)
+            execute()
         } catch (e: CommandFailure) {
             if (e.code != CommandPermissions.REQUIRED) throw e
             val requested = withContext(Dispatchers.Main.immediate) {
@@ -2363,6 +2707,88 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                 }
             }
             throw requested
+        }
+    }
+
+    private val cameraMutex = Mutex()
+
+    /** Retry entry point used after the user grants camera permission on the device. */
+    internal suspend fun executeCameraSnapshotCommand(
+        ownerKey: String,
+        caption: String,
+        facing: String = "front",
+    ): JSONObject {
+        val session = activeControlLink.get()
+            ?.takeIf { it.ownerKey == ownerKey && it.session.isReadyAndOpen }
+            ?.session
+            ?: throw CommandFailure("disconnected", s(R.string.chat_error_disconnected, "Connect to Muse and try again."))
+        return cameraSnapshot(session, ownerKey, caption, facing)
+    }
+
+    internal suspend fun cameraSnapshot(
+        session: LinkSession,
+        ownerKey: String,
+        caption: String,
+        facing: String = "front",
+    ): JSONObject {
+        val front = when (facing.trim().lowercase()) {
+            "", "front" -> true
+            "back" -> false
+            else -> throw CommandFailure("invalid_params", "facing must be \"front\" or \"back\"")
+        }
+        val chats = chatsFor(ownerKey, session)
+        val ctx = appContext ?: throw CommandFailure("unavailable", "device unavailable")
+        if (!cameraMutex.tryLock()) {
+            throw CommandFailure("camera_busy", "A photo is already being taken")
+        }
+        try {
+            faceWatcher?.stop()
+            setCameraStatus(s(R.string.camera_taking, "Taking a photo…"))
+            val photo = CameraSnapshotCapture(ctx).capture(front)
+            if (store?.matchesPairing(ownerKey) != true) {
+                throw CommandFailure("unpaired", "unpaired")
+            }
+            setCameraStatus(s(R.string.camera_sending, "Sending the photo…"))
+            val text = caption.trim().take(500).ifEmpty {
+                s(R.string.camera_caption_default, "Photo taken with the Echo Muse camera.")
+            }
+            val receipt = try {
+                session.sendImage(
+                    imageBytes = photo.jpeg,
+                    mimeType = "image/jpeg",
+                    sessionId = chats.threadId,
+                    message = text,
+                    filename = "echo-muse-camera.jpg",
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                throw CommandFailure("send_failed", "Could not send the photo: ${e.message}")
+            }
+            setCameraStatus(s(R.string.camera_sent, "Photo sent"), clearAfterMs = 2_500L)
+            return JSONObject()
+                .put("sent", true)
+                .put("chat", chats.selected)
+                .put("message_id", receipt.messageId)
+                .put("width", photo.width)
+                .put("height", photo.height)
+                .put("bytes", photo.jpeg.size)
+                .put("facing", photo.facing)
+        } catch (e: Exception) {
+            setCameraStatus("")
+            throw e
+        } finally {
+            cameraMutex.unlock()
+        }
+    }
+
+    private fun setCameraStatus(text: String, clearAfterMs: Long? = null) {
+        _state.update { it.copy(cameraStatusText = text) }
+        if (clearAfterMs != null && text.isNotEmpty()) {
+            scope.launch {
+                delay(clearAfterMs)
+                _state.update { if (it.cameraStatusText == text) it.copy(cameraStatusText = "") else it }
+            }
         }
     }
 
@@ -2426,6 +2852,14 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                     .put("wake_word_enabled", s.wakeWordEnabled)
                     .put("wake_listening_active", s.wakeListeningActive)
                     .put("hardware_mic_muted", s.hardwareMicMuted)
+                    .put("battery_percent", s.batteryPercent)
+                    .put("battery_charging", s.batteryCharging)
+                    .put("face_reaction_enabled", s.faceReactionEnabled)
+                    .put("camera_watching", s.cameraWatching)
+                    .put("auto_brightness_enabled", s.autoBrightnessEnabled)
+                    .put("ambient_lux", s.ambientLux.toDouble())
+                    .put("timers", s.timers.size)
+                    .put("active_notices", s.notices.size)
             }
             "display.card" -> {
                 val st = store
@@ -2451,6 +2885,121 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                 } else {
                     JSONObject().put("pinned", text)
                 }
+            }
+            "display.dashboard", "display.notice", "display.notice.clear",
+            "timer.set", "alarm.set", "timer.list", "timer.cancel" -> {
+                if (ownerKey != null && store != null && !store!!.matchesPairing(ownerKey)) {
+                    throw CommandFailure("unpaired", "unpaired")
+                }
+                executeStandbyFeatureCommand(name, params)
+            }
+            else -> throw CommandFailure("unsupported", "unknown command: $name")
+        }
+    }
+
+
+    private fun executeStandbyFeatureCommand(name: String, params: JSONObject): JSONObject {
+        val now = System.currentTimeMillis()
+        fun timerJson(entry: TimerEntry): JSONObject = entry.toJson()
+            .put("remaining_ms", entry.remainingMs(now))
+            .put("remaining", TimerMath.formatRemaining(entry.remainingMs(now)))
+        return when (name) {
+            "display.dashboard" -> {
+                val dashboard = DashboardState.sanitize(
+                    sanitizeDisplayText(params.optString("title", "")),
+                    sanitizeDisplayText(params.optString("lines", "")).split("\n"),
+                )
+                _state.update { it.copy(dashboard = dashboard) }
+                persistFeatures()
+                JSONObject()
+                    .put("title", dashboard.title)
+                    .put("lines", JSONArray(dashboard.lines))
+                    .put("battery_percent", _state.value.batteryPercent)
+                    .put("battery_charging", _state.value.batteryCharging)
+            }
+            "display.notice" -> {
+                val title = sanitizeDisplayText(params.optString("title", "")).trim()
+                if (title.isEmpty()) {
+                    throw CommandFailure("invalid_params", "title is required")
+                }
+                val notice = NoticeState.sanitize(
+                    id = params.optString("id", ""),
+                    title = title,
+                    body = sanitizeDisplayText(params.optString("body", "")),
+                    priority = params.optInt("priority", NoticeState.PRIORITY_NORMAL),
+                    ttlMinutes = params.optLong("ttl_minutes", NoticeState.DEFAULT_TTL_MINUTES),
+                    nowMs = now,
+                )
+                _state.update { it.copy(notices = NoticeMath.upsert(it.notices, notice, now)) }
+                persistFeatures()
+                notice.toJson().put("active_notices", _state.value.notices.size)
+            }
+            "display.notice.clear" -> {
+                val id = params.optString("id", "").trim()
+                val before = _state.value.notices.size
+                _state.update {
+                    it.copy(notices = if (id.isEmpty()) emptyList() else it.notices.filter { n -> n.id != id })
+                }
+                persistFeatures()
+                JSONObject()
+                    .put("cleared", before - _state.value.notices.size)
+                    .put("active_notices", _state.value.notices.size)
+            }
+            "timer.set" -> {
+                val minutes = params.optLong("minutes", 0L)
+                val seconds = params.optLong("seconds", 0L)
+                val totalSeconds = minutes * 60 + seconds
+                if (totalSeconds <= 0L || totalSeconds > 7L * 24 * 3600) {
+                    throw CommandFailure("invalid_params", "give minutes and/or seconds between 1 second and 7 days")
+                }
+                val entry = TimerEntry(
+                    id = params.optString("id", "").trim().take(64).ifEmpty { "timer-$now" },
+                    label = sanitizeDisplayText(params.optString("label", "")).trim().take(60),
+                    kind = TimerKind.TIMER,
+                    triggerAtMs = now + totalSeconds * 1000L,
+                )
+                _state.update { it.copy(timers = TimerMath.upsert(it.timers, entry)) }
+                persistFeatures()
+                timerJson(entry)
+            }
+            "alarm.set" -> {
+                val parsed = TimerMath.parseAlarmTime(params.optString("time", ""))
+                    ?: throw CommandFailure("invalid_params", "time must be HH:mm (24-hour)")
+                val entry = TimerEntry(
+                    id = params.optString("id", "").trim().take(64).ifEmpty { "alarm-$now" },
+                    label = sanitizeDisplayText(params.optString("label", "")).trim().take(60),
+                    kind = TimerKind.ALARM,
+                    triggerAtMs = TimerMath.nextAlarmMs(
+                        parsed.first,
+                        parsed.second,
+                        LocalDateTime.now(),
+                        ZoneId.systemDefault(),
+                    ),
+                )
+                _state.update { it.copy(timers = TimerMath.upsert(it.timers, entry)) }
+                persistFeatures()
+                timerJson(entry)
+            }
+            "timer.list" -> JSONObject()
+                .put("timers", JSONArray(_state.value.timers.map { timerJson(it) }))
+                .put("now_ms", now)
+            "timer.cancel" -> {
+                val id = params.optString("id", "").trim()
+                val label = params.optString("label", "").trim()
+                val before = _state.value.timers.size
+                _state.update {
+                    it.copy(
+                        timers = when {
+                            id.isNotEmpty() -> it.timers.filter { t -> t.id != id }
+                            label.isNotEmpty() -> it.timers.filter { t -> t.label != label }
+                            else -> emptyList()
+                        },
+                    )
+                }
+                persistFeatures()
+                JSONObject()
+                    .put("cancelled", before - _state.value.timers.size)
+                    .put("timers", JSONArray(_state.value.timers.map { timerJson(it) }))
             }
             else -> throw CommandFailure("unsupported", "unknown command: $name")
         }

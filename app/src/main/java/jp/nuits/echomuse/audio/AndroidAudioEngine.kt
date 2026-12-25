@@ -7,6 +7,7 @@ import android.media.AudioRecord
 import android.media.AudioTrack
 import android.media.MediaRecorder
 import jp.nuits.muse.protocol.RealtimeVoiceCall
+import jp.nuits.muse.protocol.VoicePcmSink
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.concurrent.Executors
@@ -199,4 +200,46 @@ class AndroidMic24kCapture {
             return true
         }
     }
+}
+
+/**
+ * Call playback tuning for phones. The SDK track defaults to a 24 kHz
+ * AudioTrack (fine on Echo Show), but phones run their output at 48 kHz, so
+ * the HAL resamples every frame. Feeding the SDK's own 24->48 kHz upsampler
+ * at the native rate avoids that. A small gain reduction also keeps
+ * near-full-scale TTS peaks from distorting on a small phone speaker.
+ */
+object CallAudio {
+    const val GAIN = 0.85
+
+    /** SDK track supports exactly 24 kHz or 48 kHz; prefer native 48 kHz. */
+    fun deviceRateForNative(nativeRate: Int?): Int =
+        if (nativeRate == 48_000) 48_000 else RealtimeVoiceCall.SAMPLE_RATE
+
+    fun attenuatePcm16(pcm: ByteArray, gain: Double = GAIN): ByteArray {
+        if (gain >= 1.0) return pcm
+        val out = ByteArray(pcm.size)
+        var i = 0
+        while (i + 1 < pcm.size) {
+            val sample = (pcm[i].toInt() and 0xFF) or (pcm[i + 1].toInt() shl 8)
+            val scaled = (sample * gain).roundToInt().coerceIn(-32768, 32767)
+            out[i] = (scaled and 0xFF).toByte()
+            out[i + 1] = ((scaled shr 8) and 0xFF).toByte()
+            i += 2
+        }
+        if (i < pcm.size) out[i] = pcm[i]
+        return out
+    }
+}
+
+/** Delegates queue accounting to the SDK track; only scales sample level. */
+class AttenuatingPcmSink(
+    private val delegate: VoicePcmSink,
+    private val gain: Double = CallAudio.GAIN,
+) : VoicePcmSink {
+    override val queueCapacityBytes: Int get() = delegate.queueCapacityBytes
+    override val queuedBytes: Int get() = delegate.queuedBytes
+    override fun writePcm(pcm: ByteArray): Int =
+        delegate.writePcm(CallAudio.attenuatePcm16(pcm, gain))
+    override fun flushPcm(): Int = delegate.flushPcm()
 }

@@ -33,6 +33,11 @@
     <string name="perm_pause_sent">一時停止をリクエストしました</string>
     <string name="perm_next_sent">次の曲をリクエストしました</string>
     <string name="perm_previous_sent">前の曲をリクエストしました</string>
+    <string name="perm_camera_sent">写真を撮って送信しました</string>
+    <string name="camera_taking">カメラで撮影中…</string>
+    <string name="camera_sending">写真を送信中…</string>
+    <string name="camera_sent">写真を送信しました</string>
+    <string name="camera_caption_default">Echo Museのカメラで撮影した写真です。</string>
 
     <string name="token_not_set">未設定</string>
     <string name="status_unpaired">未ペアリング</string>
@@ -105,6 +110,12 @@
     <string name="settings_row_call_mode">通話モード</string>
     <string name="settings_mode_voice">音声</string>
     <string name="settings_mode_video">映像</string>
+    <string name="settings_row_background">背景</string>
+    <string name="settings_background_auto">自動</string>
+    <string name="settings_background_room">ごまの部屋</string>
+    <string name="settings_background_night">夜空</string>
+    <string name="settings_background_sakura">さくら</string>
+    <string name="settings_background_lake">湖</string>
     <string name="settings_row_wake">「Hey Muse」で呼び出す</string>
     <string name="settings_row_sensitivity">Hey Muse の感度</string>
     <string name="settings_sensitivity_low">低</string>
@@ -161,4 +172,12 @@
     <string name="setup_step3_start">スマートディスプレイを開始 ▶</string>
     <string name="setup_step3_help_title">使い方</string>
     <string name="setup_step3_help_body">・「Hey Muse」と話しかけるか、待機画面の「タップして話す」を押すとリアルタイム音声対話が始まります。\n・「さようなら」と言うか右下の「終了」を押すと待機時計に戻ります。</string>
+    <string name="standby_battery">電池 %1$d%%</string>
+    <string name="standby_battery_charging">充電中 %1$d%%</string>
+    <string name="standby_camera_watching">● カメラ見守り中</string>
+    <string name="standby_wave_greeting">やあ、mk</string>
+    <string name="standby_timer_done">時間だよ: %1$s</string>
+    <string name="settings_row_face">顔が見えたら手を振り返す</string>
+    <string name="settings_row_auto_brightness">部屋の明るさで自動調光</string>
+    <string name="settings_row_reduced_motion">動きを減らす</string>
 </resources>

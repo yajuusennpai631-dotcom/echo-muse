@@ -34,6 +34,11 @@
     <string name="perm_pause_sent">Requested pause</string>
     <string name="perm_next_sent">Requested next track</string>
     <string name="perm_previous_sent">Requested previous track</string>
+    <string name="perm_camera_sent">Photo taken and sent</string>
+    <string name="camera_taking">Taking a photo…</string>
+    <string name="camera_sending">Sending the photo…</string>
+    <string name="camera_sent">Photo sent</string>
+    <string name="camera_caption_default">Photo taken with the Echo Muse camera.</string>
 
     <string name="token_not_set">Not set</string>
     <string name="status_unpaired">Unpaired</string>
@@ -106,6 +111,12 @@
     <string name="settings_row_call_mode">Call mode</string>
     <string name="settings_mode_voice">Voice</string>
     <string name="settings_mode_video">Video</string>
+    <string name="settings_row_background">Background</string>
+    <string name="settings_background_auto">Auto</string>
+    <string name="settings_background_room">Room</string>
+    <string name="settings_background_night">Night sky</string>
+    <string name="settings_background_sakura">Sakura</string>
+    <string name="settings_background_lake">Lake</string>
     <string name="settings_row_wake">Wake with \"Hey Muse\"</string>
     <string name="settings_row_sensitivity">Hey Muse sensitivity</string>
     <string name="settings_sensitivity_low">Low</string>
@@ -162,4 +173,12 @@
     <string name="setup_step3_start">Start Smart Display ▶</string>
     <string name="setup_step3_help_title">How to use</string>
     <string name="setup_step3_help_body">• Say \"Hey Muse\" or tap \"Tap to talk\" on the standby screen to start a live voice conversation.\n• Say \"Goodbye\" or tap \"End\" at the bottom right to return to the clock.</string>
+    <string name="standby_battery">Battery %1$d%%</string>
+    <string name="standby_battery_charging">Charging %1$d%%</string>
+    <string name="standby_camera_watching">● Camera watching</string>
+    <string name="standby_wave_greeting">Hi there</string>
+    <string name="standby_timer_done">Time: %1$s</string>
+    <string name="settings_row_face">Wave back when a face appears</string>
+    <string name="settings_row_auto_brightness">Auto brightness from room light</string>
+    <string name="settings_row_reduced_motion">Reduce motion</string>
 </resources>
