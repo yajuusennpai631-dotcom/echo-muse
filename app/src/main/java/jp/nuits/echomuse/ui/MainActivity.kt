@@ -68,6 +68,7 @@ import kotlinx.coroutines.withContext
 import jp.nuits.echomuse.service.BackgroundStatus
 import jp.nuits.echomuse.service.NotificationFilter
 import jp.nuits.echomuse.service.ScreenCapture
+import jp.nuits.echomuse.service.SelfPairGuide
 import jp.nuits.echomuse.service.CallPhase
 import jp.nuits.echomuse.service.CommandPermissions
 import jp.nuits.echomuse.service.EchoMuseRuntime
@@ -332,6 +333,7 @@ class MainActivity : Activity() {
     private lateinit var setupStatus: TextView
     private lateinit var setupPrimaryBtn: TextView
     private lateinit var setupSecondaryBtn: TextView
+    private lateinit var setupTertiaryBtn: TextView
     private lateinit var setupHelpTitle: TextView
     private lateinit var setupHelp: TextView
 
@@ -1257,7 +1259,7 @@ class MainActivity : Activity() {
             setLineSpacing(dp(5).toFloat(), 1f)
             gravity = Gravity.START or Gravity.TOP
         }
-        place(setupHelp, margin, dp(324), w - margin * 2, (h - dp(324) - dp(176)).coerceAtLeast(dp(80)))
+        place(setupHelp, margin, dp(324), w - margin * 2, (h - dp(324) - dp(244)).coerceAtLeast(dp(80)))
         val actions = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER
@@ -1273,8 +1275,18 @@ class MainActivity : Activity() {
             setPadding(dp(20), 0, dp(20), 0)
             maxLines = 2
         }
-        actions.addView(setupSecondaryBtn, LinearLayout.LayoutParams(MATCH_PARENT, dp(56)))
-        place(actions, margin, h - dp(168), w - margin * 2, dp(140))
+        actions.addView(
+            setupSecondaryBtn,
+            LinearLayout.LayoutParams(MATCH_PARENT, dp(56)).apply { bottomMargin = dp(12) },
+        )
+        setupTertiaryBtn = label("", 18, true).apply {
+            background = roundedBg(0x12FFFFFF, dp(28).toFloat(), 0x2BFFFFFF, 1)
+            setPadding(dp(20), 0, dp(20), 0)
+            maxLines = 2
+            visibility = View.GONE
+        }
+        actions.addView(setupTertiaryBtn, LinearLayout.LayoutParams(MATCH_PARENT, dp(56)))
+        place(actions, margin, h - dp(236), w - margin * 2, dp(208))
     }
 
     /** Minimal app drawer for kiosk/home use; launching stays optional. */
@@ -2254,6 +2266,7 @@ class MainActivity : Activity() {
                     setupSecondaryBtn.visibility = View.GONE
                 }
 
+                setupTertiaryBtn.visibility = View.GONE
                 setupHelpTitle.text = getString(R.string.setup_step1_help_title)
                 setupHelp.text = getString(R.string.setup_step1_help_body)
             }
@@ -2283,6 +2296,18 @@ class MainActivity : Activity() {
                     EchoMuseRuntime.stopBlePairing()
                     EchoMuseRuntime.openSetupStep(1)
                 }
+                // Same-phone shortcut: open the pairing window (it keeps
+                // running in the resident service) and jump into the Muse
+                // app. See SelfPairGuide for why this cannot fully
+                // self-pair and why another phone is the reliable path.
+                setupTertiaryBtn.visibility = View.VISIBLE
+                setupTertiaryBtn.text = getString(R.string.setup_step2_self_pair)
+                setupTertiaryBtn.setOnClickListener {
+                    if (SelfPairGuide.shouldStartPairingWindow(st.pairingWindowOpen)) {
+                        EchoMuseRuntime.startBlePairing(force = st.isPaired)
+                    }
+                    openMuseAppForPairing()
+                }
 
                 setupHelpTitle.text = getString(R.string.setup_step2_help_title)
                 setupHelp.text = getString(R.string.setup_step2_help_body)
@@ -2295,10 +2320,34 @@ class MainActivity : Activity() {
 
                 setupPrimaryBtn.setOnClickListener { EchoMuseRuntime.openSetupStep(null) }
                 setupSecondaryBtn.visibility = View.GONE
+                setupTertiaryBtn.visibility = View.GONE
 
                 setupHelpTitle.text = getString(R.string.setup_step3_help_title)
                 setupHelp.text = getString(R.string.setup_step3_help_body)
             }
+        }
+    }
+
+    /**
+     * Opens the Muse app so the user can go to Settings → Devices → Add
+     * Device while the BLE pairing window stays open in the background.
+     * Falls back to a toast when the Muse app is not installed.
+     */
+    private fun openMuseAppForPairing() {
+        val installed = SelfPairGuide.MUSE_APP_PACKAGES.filter { pkg ->
+            packageManager.getLaunchIntentForPackage(pkg) != null
+        }.toSet()
+        val pkg = SelfPairGuide.pickMuseAppPackage(installed)
+        val intent = pkg?.let { packageManager.getLaunchIntentForPackage(it) }
+        if (intent == null) {
+            Toast.makeText(this, R.string.setup_step2_muse_app_not_found, Toast.LENGTH_LONG).show()
+            return
+        }
+        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        try {
+            startActivity(intent)
+        } catch (_: ActivityNotFoundException) {
+            Toast.makeText(this, R.string.setup_step2_muse_app_not_found, Toast.LENGTH_LONG).show()
         }
     }
 

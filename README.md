@@ -20,6 +20,7 @@ This fork adapts Echo Muse for a spare Android phone used as a dedicated Muse te
 - Call playback at the device-native sample rate with slightly reduced gain to avoid speaker distortion
 - Background residency: battery-optimization exemption shortcut, screen-off wake-word wake lock, boot/update restart with tap-to-resume fallback, recents-swipe survival, resident notification with standby/call status
 - Extra device commands: whitelisted notification inbox (auth codes filtered on-device), battery/Wi-Fi event reports, torch, vibrate, find-device beep, QR/barcode scan (ZXing core, Apache-2.0), app launch, browser open, Do Not Disturb, local TTS, clipboard, USB list, NFC tag modes, BLE presence, motion-watch snapshots, screen capture and screen-frames contact sheets with consent, home-app (kiosk) shortcut and an apps button on standby
+- Same-phone pairing shortcut on the Bluetooth pairing screen: opens the 10-minute pairing window and jumps into the Muse app. Device credentials are only minted for the signed-in Muse app over BLE provisioning, so pairing cannot complete inside Echo Muse alone, and a phone usually cannot see its own BLE advertisement; adding from another phone/tablet remains the reliable path
 
 ## Repository layout
 

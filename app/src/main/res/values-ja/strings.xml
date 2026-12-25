@@ -169,8 +169,10 @@
     <string name="setup_step2_start_repair">再ペアリングを開始（10分間）</string>
     <string name="setup_step2_start">受付を開始（10分間）</string>
     <string name="setup_step2_back_token">◀ トークン</string>
+    <string name="setup_step2_self_pair">このスマホで試す（Museアプリを開く）</string>
+    <string name="setup_step2_muse_app_not_found">このスマホにMuseアプリが見つかりませんでした。受付は10分間続くので、別のスマホやタブレットのMuseアプリからこのデバイスを追加してください。</string>
     <string name="setup_step2_help_title">スマホの Muse アプリで接続</string>
-    <string name="setup_step2_help_body">Settings → Devices → Developer mode で「Allow community devices」を有効にします。\n「Add Device」から上のデバイスを選び、現在の Wi-Fi 接続を確認してください。</string>
+    <string name="setup_step2_help_body">Settings → Devices → Developer mode で「Allow community devices」を有効にします。\n「Add Device」から上のデバイスを選び、現在の Wi-Fi 接続を確認してください。\n\nこのスマホで完結させたい場合：下のボタンで受付（10分間）を開始してMuseアプリへ移動できます。ただしスマホは自分のBluetooth信号を見つけられないことが多く、このデバイスが一覧に出ない場合があります。出ないときは、別のスマホやタブレットのMuseアプリから追加してください。受付はアプリを切り替えている間も続きます。</string>
 
     <string name="setup_step3_header">接続完了</string>
     <string name="setup_step3_title">✓ %1$s とペアリング完了</string>

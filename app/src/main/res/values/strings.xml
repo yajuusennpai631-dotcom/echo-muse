@@ -170,8 +170,10 @@
     <string name="setup_step2_start_repair">Start re-pairing (10 min)</string>
     <string name="setup_step2_start">Start pairing (10 min)</string>
     <string name="setup_step2_back_token">◀ Token</string>
+    <string name="setup_step2_self_pair">Try on this phone (open the Muse app)</string>
+    <string name="setup_step2_muse_app_not_found">The Muse app was not found on this phone. Pairing stays open for 10 minutes; add this device from the Muse app on another phone or tablet.</string>
     <string name="setup_step2_help_title">Connect from the Muse app on your phone</string>
-    <string name="setup_step2_help_body">Enable \"Allow community devices\" under Settings → Devices → Developer mode.\nSelect the device above from \"Add Device\" and confirm your current Wi-Fi connection.</string>
+    <string name="setup_step2_help_body">Enable \"Allow community devices\" under Settings → Devices → Developer mode.\nSelect the device above from \"Add Device\" and confirm your current Wi-Fi connection.\n\nPairing on this same phone: the button below opens the 10-minute pairing window and jumps into the Muse app, but a phone usually cannot see its own Bluetooth signal, so this device may not appear. If it does not, add it from the Muse app on another phone or tablet. The pairing window keeps running while you switch apps.</string>
 
     <string name="setup_step3_header">Connected</string>
     <string name="setup_step3_title">✓ Paired with %1$s</string>

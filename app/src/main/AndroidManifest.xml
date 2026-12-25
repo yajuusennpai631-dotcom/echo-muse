@@ -52,6 +52,9 @@
         <package android:name="com.google.android.gm" />
         <package android:name="com.twitter.android" />
         <package android:name="com.google.android.calendar" />
+        <!-- Muse app ("Muse from Meta"): visibility for the same-phone
+             pairing shortcut that jumps into Add Device. -->
+        <package android:name="com.facebook.aura" />
     </queries>
 
     <application
