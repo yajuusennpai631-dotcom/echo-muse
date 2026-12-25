@@ -50,6 +50,21 @@ internal object BackgroundMath {
 
     /** Delay before the restart alarm fires after the task is swiped away. */
     const val TASK_REMOVED_RESTART_DELAY_MS = 3_000L
+
+    /**
+     * Foreground-service type for the resident service at startup.
+     *
+     * The manifest also declares mediaProjection (needed for screen
+     * capture), but Android 14 refuses to start a mediaProjection-typed
+     * foreground service before the user grants capture consent, throwing
+     * SecurityException from startForeground(). Calling the two-argument
+     * startForeground() defaults to every type in the manifest, so the
+     * resident service must ask for the microphone type explicitly and
+     * only add mediaProjection after consent (see
+     * EchoMuseService.promoteForMediaProjection).
+     */
+    const val RESIDENT_FOREGROUND_SERVICE_TYPE =
+        android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
 }
 
 internal object BackgroundStatus {

@@ -394,7 +394,13 @@ class MainActivity : Activity() {
         ensureScreenUnlockedAndAwake()
 
         EchoMuseRuntime.initialize(this)
-        EchoMuseService.start(this)
+        // A refused foreground-service start must not take the UI down
+        // with it; the screen still opens and shows the current state.
+        try {
+            EchoMuseService.start(this)
+        } catch (e: Exception) {
+            android.util.Log.w("EchoMuse", "resident service start refused: ${e.message}")
+        }
 
         backgroundMode = BackgroundMode.fromName(
             getSharedPreferences(PREFS_NAME, MODE_PRIVATE).getString(PREF_BACKGROUND, null),

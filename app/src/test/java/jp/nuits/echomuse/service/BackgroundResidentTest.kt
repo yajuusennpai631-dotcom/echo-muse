@@ -71,6 +71,21 @@ class BackgroundResidentTest {
     }
 
     @Test
+    fun residentForegroundTypeExcludesMediaProjection() {
+        // Regression: claiming mediaProjection at startup crashes on
+        // Android 14 before capture consent is granted.
+        val type = BackgroundMath.RESIDENT_FOREGROUND_SERVICE_TYPE
+        assertEquals(
+            android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE,
+            type,
+        )
+        assertEquals(
+            0,
+            type and android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION,
+        )
+    }
+
+    @Test
     fun taskRemovedRestartIsPromptButNotImmediate() {
         assertTrue(BackgroundMath.TASK_REMOVED_RESTART_DELAY_MS in 1_000L..30_000L)
     }

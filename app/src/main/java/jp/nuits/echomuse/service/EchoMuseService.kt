@@ -3348,7 +3348,11 @@ A smart display / spare phone running Echo Muse with local Hey Muse wake-word de
         val chats = chatsFor(owned.ownerKey, owned.session)
         val ctx = appContext ?: throw CommandFailure("unavailable", "device unavailable")
         EchoMuseService.promoteForMediaProjection()
-        val jpeg = ScreenCapture.captureJpeg(ctx)
+        val jpeg = try {
+            ScreenCapture.captureJpeg(ctx)
+        } finally {
+            EchoMuseService.demoteFromMediaProjection()
+        }
         if (store?.matchesPairing(owned.ownerKey) != true) {
             throw CommandFailure("unpaired", "unpaired")
         }
@@ -3838,6 +3842,24 @@ class EchoMuseService : Service() {
             }
         }
 
+        /**
+         * Drop the mediaProjection type again after a capture. Consent is
+         * single-use on Android 14+, so keeping the type would make any
+         * later startForeground() fail until the next consent.
+         */
+        fun demoteFromMediaProjection() {
+            val service = instance ?: return
+            try {
+                service.startForeground(
+                    NOTIFICATION_ID,
+                    service.buildNotification(),
+                    BackgroundMath.RESIDENT_FOREGROUND_SERVICE_TYPE,
+                )
+            } catch (e: Exception) {
+                Log.w("EchoMuse", "mediaProjection demote failed: ${e.message}")
+            }
+        }
+
         fun start(context: Context) {
             val intent = Intent(context, EchoMuseService::class.java)
             context.startForegroundService(intent)
@@ -3852,7 +3874,14 @@ class EchoMuseService : Service() {
         isRunning = true
         instance = this
         createNotificationChannel()
-        startForeground(NOTIFICATION_ID, buildNotification())
+        // Explicit microphone type only: the two-argument overload would
+        // claim every manifest type, including mediaProjection, which
+        // Android 14 rejects before capture consent and crashes startup.
+        startForeground(
+            NOTIFICATION_ID,
+            buildNotification(),
+            BackgroundMath.RESIDENT_FOREGROUND_SERVICE_TYPE,
+        )
         ServiceRestarter.cancelResumeNotification(this)
         EchoMuseRuntime.initialize(this)
         // Keep the resident notification text in sync with standby/call state.
